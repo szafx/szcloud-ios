@@ -182,6 +182,31 @@ enum BaiduSign {
             if msg.isEmpty { msg = BaiduApi.s(j, "errmsg") }
             throw IOException("locatedownload errno=\(ec): \(msg)")
         }
+        var picked = pickUrl(j)
+        // 大文件限速：locatedownload 对超阈值文件返回 csl=80 慢速链接（~80KB/s）。
+        // 官方播放器通道 origin=player 无 dlna 内容闸门、给 csl=1001（实测 ~1MB/s，快 10 倍+）。
+        if !picked.url.isEmpty && picked.csl != "0" {
+            var q2 = q
+            q2["origin"] = "player"
+            BaiduApi.apiThrottle()
+            if let r2 = try? BaiduApi.http("GET", "https://d.pcs.baidu.com/rest/2.0/pcs/file?" + sortedForm(q2), ua: appUa()),
+               let j2 = BaiduApi.jdict(r2.body),
+               BaiduApi.i(j2, "errno", BaiduApi.i(j2, "error_code", 0)) == 0 {
+                let p2 = pickUrl(j2)
+                if !p2.url.isEmpty { picked = p2 }
+            }
+        }
+        let best = picked.url
+        if best.isEmpty { throw IOException("locatedownload 无可用直链") }
+        lock.lock()
+        dlinkCache[path] = best
+        dlinkAt[path] = Date().timeIntervalSince1970
+        lock.unlock()
+        return best
+    }
+
+    /// 从 locatedownload 响应 urls[] 挑直链（跳过 encrypt=1 的 d2-ant 加密流），并返回其 csl 档位
+    private static func pickUrl(_ j: [String: Any]) -> (url: String, csl: String) {
         var best = ""
         if let urls = BaiduApi.jarr(j["urls"]) {
             for it in urls {
@@ -189,16 +214,16 @@ enum BaiduSign {
                 if BaiduApi.i(o, "encrypt", 0) != 0 { continue }
                 let u = BaiduApi.s(o, "url")
                 if u.isEmpty { continue }
-                if u.hasPrefix("https://") && u.contains("baidupcs.com") { best = u; break }
+                if u.hasPrefix("https://") && u.contains("baidupcs.com") { return (u, cslOf(u)) }
                 if best.isEmpty && u.hasPrefix("https://") { best = u }
             }
         }
-        if best.isEmpty { throw IOException("locatedownload 无可用直链") }
-        lock.lock()
-        dlinkCache[path] = best
-        dlinkAt[path] = Date().timeIntervalSince1970
-        lock.unlock()
-        return best
+        return (best, cslOf(best))
+    }
+
+    private static func cslOf(_ u: String) -> String {
+        guard let r = u.range(of: "csl=") else { return "" }
+        return String(u[r.upperBound...].prefix(while: { $0 != "&" }))
     }
 
     private static func ensureIdentity(_ cookie: String, _ bduss: String, _ devId: String) throws {
