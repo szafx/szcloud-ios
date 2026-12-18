@@ -283,7 +283,11 @@ final class TaskManager: ObservableObject {
     private func runTask(_ t: BFTask) {
         if t.removed { return }
         current = t
-        defer { current = nil }
+        defer {
+            current = nil
+            endBgGrace()
+        }
+        beginBgGrace()
         var r: Resolved? = nil
         defer {
             // 改名副本必须在下载结束后再删（dlink 与网盘文件存在性挂钩）
@@ -409,6 +413,27 @@ final class TaskManager: ObservableObject {
         if t.status == BFTask.FAILED && !t.removed &&
             (t.error.contains("hitcode:106") || t.error.contains("风控冷却中")) {
             scheduleRequeueAfterCooldown(t)
+        }
+    }
+
+    // MARK: - 后台延寿（beginBackgroundTask：退后台后多 ~30 秒执行时间，过期系统收回）
+
+    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+
+    private func beginBgGrace() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.bgTaskId == .invalid else { return }
+            self.bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "bd-fast-download") { [weak self] in
+                self?.endBgGrace()
+            }
+        }
+    }
+
+    private func endBgGrace() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.bgTaskId != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(self.bgTaskId)
+            self.bgTaskId = .invalid
         }
     }
 

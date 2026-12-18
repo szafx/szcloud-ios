@@ -9,6 +9,7 @@ final class PlayerCore: ObservableObject {
     let mpv = MPVController()
     let canvas = DanmakuCanvas()
     let spec: AppModel.PlayerSpec
+    var pip: PiPController? = nil
 
     @Published var index: Int
     @Published var showDanmaku: Bool = DanmakuSettings.isShow
@@ -41,6 +42,11 @@ final class PlayerCore: ObservableObject {
 
     func start() {
         mpv.start()
+        // 画中画：mpv 的 AVSampleBufferDisplayLayer 作为 PiP 内容源；自动 PiP（回主屏自动弹小窗）
+        let p = PiPController(sampleBufferDisplayLayer: mpv.displayLayer)
+        p.delegate = self
+        pip = p
+        p.setAutoStartEnabled(true)
         canvas.currentTime = { [weak self] in self?.mpv.position ?? 0 }
         canvas.enabled = showDanmaku
         canvas.timeOffsetMs = DanmakuSettings.timeOffsetMs
@@ -135,6 +141,38 @@ final class PlayerCore: ObservableObject {
                 AppModel.shared.showToast("已加载弹幕：\(d.displayName)（\(items.count) 条）")
             }
         }
+    }
+}
+
+// MARK: - 画中画代理（PlayerCore）
+
+extension PlayerCore: PiPControllerDelegate {
+    func pipController(_ controller: PiPController, willStartPictureInPicture: Bool) {}
+    func pipController(_ controller: PiPController, didStartPictureInPicture: Bool) {}
+    func pipController(_ controller: PiPController, willStopPictureInPicture: Bool) {}
+    func pipController(_ controller: PiPController, didStopPictureInPicture: Bool) {}
+    func pipController(_ controller: PiPController, restoreUserInterfaceForPictureInPictureStop completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(true)
+    }
+    func pipControllerPlay(_ controller: PiPController) {
+        mpv.setPaused(false)
+        pip?.setPlaybackRate(1.0)
+    }
+    func pipControllerPause(_ controller: PiPController) {
+        mpv.setPaused(true)
+        pip?.setPlaybackRate(0.0)
+    }
+    func pipController(_ controller: PiPController, skipByInterval interval: CMTime) {
+        mpv.seekBy(CMTimeGetSeconds(interval))
+    }
+    func pipControllerIsPlaying(_ controller: PiPController) -> Bool {
+        !mpv.paused
+    }
+    func pipControllerDuration(_ controller: PiPController) -> Double {
+        mpv.duration
+    }
+    func pipControllerCurrentPosition(_ controller: PiPController) -> Double {
+        mpv.position
     }
 }
 
@@ -306,11 +344,28 @@ struct PlayerScreen: View {
         .onAppear {
             forceOrientation(.landscapeRight)
             core.start()
+            NowPlaying.shared.onPlay = { [weak core] in core?.mpv.setPaused(false) }
+            NowPlaying.shared.onPause = { [weak core] in core?.mpv.setPaused(true) }
+            NowPlaying.shared.onToggle = { [weak core] in core?.mpv.togglePause() }
+            NowPlaying.shared.onSeek = { [weak core] t in core?.mpv.seek(to: t) }
+            NowPlaying.shared.start()
             scheduleHide()
         }
         .onDisappear {
+            core.pip?.setAutoStartEnabled(false)
+            core.pip?.stopPictureInPicture()
+            NowPlaying.shared.stop()
             core.mpv.stop()
             forceOrientation(.portrait)
+        }
+        .onReceive(core.mpv.$position) { pos in
+            core.pip?.setCurrentTimeFromSeconds(pos, duration: core.mpv.duration)
+            NowPlaying.shared.update(title: core.currentTitle, position: pos,
+                                     duration: core.mpv.duration, rate: core.mpv.paused ? 0 : 1)
+        }
+        .onReceive(core.mpv.$paused) { p in
+            core.pip?.setPlaybackRate(p ? 0 : 1)
+            core.pip?.updatePlaybackState()
         }
         .onReceive(NotificationCenter.default.publisher(for: .playerCloseSheet)) { _ in
             sheet = nil
