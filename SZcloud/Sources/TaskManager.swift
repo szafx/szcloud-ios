@@ -167,6 +167,27 @@ final class TaskManager: ObservableObject {
         bump()
     }
 
+    /// 用券成功（服务器已对账号放开 csl=0）：清直链缓存；正在下载的当前任务 暂停→恢复
+    /// （resume 后 runTask 会重新 resolve → 拿到 csl=0 快链 → .part 断点续传，不丢进度）
+    func boostRefresh() {
+        BaiduSign.invalidateDlinkCache()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let c = self.current else { return }
+            if c.status == BFTask.DOWNLOADING || c.status == BFTask.PREPARING {
+                self.pause(c)
+                self.resumeWhenPaused(c, tries: 16)
+            }
+        }
+    }
+
+    private func resumeWhenPaused(_ c: BFTask, tries: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self else { return }
+            if c.status == BFTask.PAUSED { self.resume(c) }
+            else if tries > 0 && c.pauseRequested { self.resumeWhenPaused(c, tries: tries - 1) }
+        }
+    }
+
     func retry(_ t: BFTask) {
         guard BFTask.FAILED == t.status || BFTask.CANCELED == t.status else { return }
         t.error = ""
@@ -366,6 +387,7 @@ final class TaskManager: ObservableObject {
                     t.route = TaskManager.ROUTE_GENERAL
                     persist()
                     let glink = try BaiduSign.resolve(t.path)
+                    if glink.contains("csl=80") { t.note = "大文件被百度限速 · 用券可提速" }
                     try download(t, dlink: glink, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
                     done = true
                 } catch let e as PausedError { throw e
@@ -386,6 +408,7 @@ final class TaskManager: ObservableObject {
             polyStrip(t)
             let f = downloadDir().appendingPathComponent(t.saveName.isEmpty ? t.name : t.saveName)
             if let kind = ArchiveUtil.sniff(f) { t.archiveKind = kind }
+            t.note = ""
             t.status = BFTask.DONE
             t.doneAt = Int64(Date().timeIntervalSince1970 * 1000)
             t.speed = 0

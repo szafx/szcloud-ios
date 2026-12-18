@@ -243,6 +243,18 @@ struct TransferPage: View {
         return String(format: "%.1f MB/s", Double(bps) / 1048576.0)
     }
 
+    /// 路线胶囊（有底色小标签）：多媒体=青绿 通用=紫 普通=灰（只在下载中显示，完成行不显示）
+    private func routePill(_ r: String) -> some View {
+        let c: Color = r == TaskManager.ROUTE_FAST ? Color(hex: 0x00A88F)
+            : (r == TaskManager.ROUTE_GENERAL ? Color(hex: 0x7C4DFF) : Color(hex: 0x8A94A6))
+        return Text(r)
+            .font(.system(size: 10))
+            .foregroundColor(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(RoundedRectangle(cornerRadius: 4).fill(c))
+    }
+
     private func taskRow(_ t: BFTask) -> some View {
         let checked = M.taskSelMode && M.taskSelected.contains(t.id)
         let st = t.status
@@ -256,7 +268,6 @@ struct TransferPage: View {
         if running || paused {
             progText = Fmt.sizeB(t.done) + "/" + Fmt.sizeB(t.size)
             if st == BFTask.DOWNLOADING && t.speed > 0 { progText += "   " + fmtSpeed(t.speed) }
-            if !t.route.isEmpty { progText += "   · " + t.route }
             if !t.note.isEmpty { progText += "   · " + t.note }
             if paused { progText = "已暂停   " + progText }
         }
@@ -269,7 +280,7 @@ struct TransferPage: View {
             let f = DateFormatter()
             f.locale = Locale(identifier: "zh_CN")
             f.dateFormat = "MM-dd"
-            sub = Fmt.sizeB(t.size > 0 ? t.size : t.done) + (t.route.isEmpty ? "" : " · " + t.route) + " " + f.string(from: Date(timeIntervalSince1970: Double(ts) / 1000)) + " 下载到:Download ›"
+            sub = Fmt.sizeB(t.size > 0 ? t.size : t.done) + " " + f.string(from: Date(timeIntervalSince1970: Double(ts) / 1000)) + " 下载到:Download ›"
         case BFTask.QUEUED: sub = "等待中"
         case BFTask.PREPARING: sub = "获取快链中…"
         case BFTask.DOWNLOADING, BFTask.PAUSED: subShow = false
@@ -300,11 +311,14 @@ struct TransferPage: View {
                     .padding(.top, 7)
                 }
                 if running || paused {
-                    Text(progText)
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(hex: 0xA9B2C3))
-                        .lineLimit(1)
-                        .padding(.top, 5)
+                    HStack(spacing: 6) {
+                        Text(progText)
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(hex: 0xA9B2C3))
+                            .lineLimit(1)
+                        if !t.route.isEmpty { routePill(t.route) }
+                    }
+                    .padding(.top, 5)
                 }
                 if subShow {
                     Text(sub)

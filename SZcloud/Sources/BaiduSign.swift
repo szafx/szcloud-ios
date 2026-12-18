@@ -46,6 +46,12 @@ enum BaiduSign {
         dlinkCache.removeAll(); dlinkAt.removeAll()
     }
 
+    /// 只清直链缓存（用券加速成功后重取链用；保留 uid/secret 身份缓存）
+    static func invalidateDlinkCache() {
+        lock.lock(); defer { lock.unlock() }
+        dlinkCache.removeAll(); dlinkAt.removeAll()
+    }
+
     // ---- 设备指纹 ----
     static func model() -> String { "OXF-AN00" }
     static func release() -> String { "10" }

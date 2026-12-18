@@ -747,6 +747,7 @@ final class AppModel: ObservableObject {
                         Prefs.boostUntil = Int64(Date().timeIntervalSince1970 * 1000) + durMs
                         self.boostBarCache = ""
                         self.showToast("已使用「\(name)」，提速已开启")
+                        TaskManager.shared.boostRefresh()   // 清直链缓存 + 当前任务重取链（csl=80 → csl=0）
                         DispatchQueue.global().async {
                             if let a2 = try? BaiduApi.getAssets() {
                                 DispatchQueue.main.async {
