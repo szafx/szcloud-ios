@@ -257,6 +257,7 @@ struct TransferPage: View {
             progText = Fmt.sizeB(t.done) + "/" + Fmt.sizeB(t.size)
             if st == BFTask.DOWNLOADING && t.speed > 0 { progText += "   " + fmtSpeed(t.speed) }
             if !t.route.isEmpty { progText += "   · " + t.route }
+            if !t.note.isEmpty { progText += "   · " + t.note }
             if paused { progText = "已暂停   " + progText }
         }
         var sub = ""
@@ -277,6 +278,7 @@ struct TransferPage: View {
             subColor = C.red
         default: sub = "已取消"
         }
+        if subShow && !t.note.isEmpty && st != BFTask.FAILED { sub += " · " + t.note }
 
         return HStack(spacing: 0) {
             Icon(name: FileIcons.listIcon(name: name), size: 42)

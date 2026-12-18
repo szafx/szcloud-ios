@@ -83,6 +83,10 @@ final class TaskManager: ObservableObject {
     private var workerStarted = false
     private var cooldownUntil: Int64 = 0
     private var dlnaNonMediaBlocked = false
+    // 连续下载主动软休息：满 5 分钟 → 停 60 秒（.part 续传自动继续），防连续长下载触发风控
+    private var softBreakDeadline: TimeInterval = 0
+    static let SOFT_BREAK_SECS: TimeInterval = 300
+    static let SOFT_BREAK_PAUSE: TimeInterval = 60
     private var notifAsked = false
 
     private init() {
@@ -279,6 +283,7 @@ final class TaskManager: ObservableObject {
     private func runTask(_ t: BFTask) {
         if t.removed { return }
         current = t
+        defer { current = nil }
         var r: Resolved? = nil
         defer {
             // 改名副本必须在下载结束后再删（dlink 与网盘文件存在性挂钩）
@@ -291,6 +296,7 @@ final class TaskManager: ObservableObject {
                 let min = max(1, (cooldownUntil - Int64(Date().timeIntervalSince1970 * 1000)) / 60000 + 1)
                 t.error = "风控冷却中，\(min) 分钟后再试"
                 bump()
+                scheduleRequeueAfterCooldown(t)
                 return
             }
             t.status = BFTask.PREPARING
@@ -321,6 +327,7 @@ final class TaskManager: ObservableObject {
             if t.pauseRequested { throw PausedError() }
             if t.cancelRequested { throw CanceledError() }
             t.status = BFTask.DOWNLOADING
+            softBreakDeadline = Date().timeIntervalSince1970 + TaskManager.SOFT_BREAK_SECS
             bump()
 
             var done = false
@@ -388,6 +395,32 @@ final class TaskManager: ObservableObject {
         persist()
         bump()
         if BFTask.DONE == t.status && !t.removed { notifyDone(t) }
+        if t.status == BFTask.FAILED && !t.removed &&
+            (t.error.contains("hitcode:106") || t.error.contains("风控冷却中")) {
+            scheduleRequeueAfterCooldown(t)
+        }
+    }
+
+    /// 撞限频（106）/ 冷却中：冷却时间到点后自动重新入队继续（.part 续传，不用手点重试）
+    private func scheduleRequeueAfterCooldown(_ t: BFTask) {
+        let waitMs = max(0, cooldownUntil - Int64(Date().timeIntervalSince1970 * 1000))
+        let wait = Double(waitMs) / 1000.0 + 2.0
+        DispatchQueue.global().asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self = self else { return }
+            self.cond.lock()
+            let still = t.status == BFTask.FAILED && !t.removed &&
+                (t.error.contains("hitcode:106") || t.error.contains("风控冷却中"))
+            if still {
+                t.error = ""
+                t.status = BFTask.QUEUED
+            }
+            self.cond.unlock()
+            if still {
+                self.enqueue(t)
+                self.persist()
+                self.bump()
+            }
+        }
     }
 
     private func resolveFastDlink(_ t: BFTask) throws -> Resolved {
@@ -607,6 +640,21 @@ final class TaskManager: ObservableObject {
         while pos < total {
             if t.cancelRequested { throw CanceledError() }
             if t.pauseRequested { throw PausedError() }
+            // 连续下载满 5 分钟：主动软休息 60 秒（.part 续传，自动继续），降低连续长下载风控
+            if Date().timeIntervalSince1970 >= softBreakDeadline {
+                t.note = "连续下载 5 分钟 · 休息 60 秒后自动继续"
+                t.speed = 0
+                bump()
+                let until = Date().timeIntervalSince1970 + TaskManager.SOFT_BREAK_PAUSE
+                while Date().timeIntervalSince1970 < until {
+                    if t.cancelRequested { throw CanceledError() }
+                    if t.pauseRequested { throw PausedError() }
+                    Thread.sleep(forTimeInterval: 0.5)
+                }
+                t.note = ""
+                bump()
+                softBreakDeadline = Date().timeIntervalSince1970 + TaskManager.SOFT_BREAK_SECS
+            }
             let end = min(pos + chunk - 1, total - 1)
             guard let url = URL(string: dlink) else { throw IOException("dlink 非法") }
             var req = URLRequest(url: url)
