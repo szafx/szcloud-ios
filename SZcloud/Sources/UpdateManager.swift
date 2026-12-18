@@ -1,8 +1,9 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// szcloud-hub 云端工具（对齐安卓 UpdateManager 的常量与 /status /coupon 接口）+ 更新检查。
-/// iOS 不做 App 内安装：检查更新只提示新版本。
+/// iOS 热更新：检查更新 → 弹窗 → 「立即更新」跳转浏览器下载新 IPA（Gitee 存档），TrollStore 点开安装。
 enum UpdateManager {
     static let HUB_BASE = "https://szcloud.szafx.icu"
     static let COUPON_BIND_KEY = "szbind_c89ff7680d88722c2cffe42c21c24389"
@@ -52,19 +53,24 @@ enum UpdateManager {
         return out
     }
 
-    /// 检查更新：拉 szcloud-hub 的 OTA manifest，有新版本只提示（iOS 无 App 内安装）
+    /// 检查更新：拉 szcloud-hub 的 iOS manifest（/ota/ios/manifest，KV ota:ios:manifest）。
+    /// 有新版本 → 弹窗 →「立即更新」跳转浏览器下载 IPA（Gitee 存档直链），下载完用 TrollStore 安装。
     static func checkUpdate(showUpToDate: Bool) {
         DispatchQueue.global().async {
-            let j = jsonGet(HUB_BASE + "/ota/manifest")
+            let j = jsonGet(HUB_BASE + "/ota/ios/manifest")
             let code = (j?["code"] as? NSNumber)?.intValue ?? 0
             let name = (j?["name"] as? String) ?? ""
             let desc = (j?["desc"] as? String) ?? ""
+            let ipa = j?["ipa"] as? [String: Any]
+            let urlStr = (ipa?["url"] as? String) ?? ""
             DispatchQueue.main.async {
                 if code > APP_VERSION_CODE {
                     AppModel.shared.alert = AlertKind(
                         title: "发现新版本 v\(name)",
-                        message: (desc.isEmpty ? "" : desc + "\n\n") + "iOS 版请下载最新 IPA 重新安装（GitHub：szafx/szcloud-ios Releases）。",
-                        confirm: "好", cancel: nil, onConfirm: nil)
+                        message: (desc.isEmpty ? "" : desc + "\n\n") + "点击「立即更新」用浏览器下载新 IPA，下载完在 TrollStore 中点开安装。",
+                        confirm: "立即更新", cancel: "取消", onConfirm: {
+                            if let u = URL(string: urlStr) { UIApplication.shared.open(u) }
+                        })
                 } else if showUpToDate {
                     AppModel.shared.showToast("当前已是最新版本 v\(APP_VERSION_NAME)")
                 }
