@@ -12,19 +12,29 @@ final class HTTPStreamer: NSObject, URLSessionDataDelegate {
     private var task: URLSessionDataTask? = nil
     private var onBytes: ((Data) -> Void)? = nil
 
-    /// 同步执行；返回 HTTP 状态码；数据经 onBytes 回调（在 session 队列上）
+    /// 同步执行；返回 HTTP 状态码；数据经 onBytes 回调（在 session 队列上）。
+    /// 可复用：连续多次 run 共用同一个 URLSession（HTTP keep-alive 连接复用，省 TLS 握手）。
     func run(_ request: URLRequest, onBytes: @escaping (Data) -> Void) throws -> Int {
         self.onBytes = onBytes
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = request.timeoutInterval
-        config.timeoutIntervalForResource = 3600 * 6
-        session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        statusCode = -1
+        contentRange = nil
+        streamError = nil
+        if session == nil {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = request.timeoutInterval
+            config.timeoutIntervalForResource = 3600 * 6
+            session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        }
         task = session.dataTask(with: request)
         task?.resume()
         sem.wait()
-        session.finishTasksAndInvalidate()
         if let e = streamError { throw e }
         return statusCode
+    }
+
+    func finish() {
+        session?.finishTasksAndInvalidate()
+        session = nil
     }
 
     var responseContentRange: String? { contentRange }
@@ -291,7 +301,14 @@ final class TaskManager: ObservableObject {
 
             let video = BaiduApi.isVideoName(t.name)
             var resolved: Resolved? = nil
-            let tryDlna = video || !dlnaNonMediaBlocked
+            // 续传中的非视频任务（有 .part）不再试 dlna 探测：dlna 对非媒体必被拒，
+            // 且探测下载若收到 200 会把断点 .part truncate 重下（今天 172MB→0 就是这么来的）
+            var partSize: Int64 = 0
+            let pn = t.saveName.isEmpty ? t.name : t.saveName
+            if let a = try? FileManager.default.attributesOfItem(atPath: downloadDir().appendingPathComponent(pn + ".part").path)[.size] as? NSNumber {
+                partSize = a.int64Value
+            }
+            let tryDlna = video || (!dlnaNonMediaBlocked && partSize == 0)
             if tryDlna {
                 do {
                     resolved = try resolveFastDlink(t)
@@ -558,7 +575,7 @@ final class TaskManager: ObservableObject {
             t.done = pos
             let now = Date().timeIntervalSince1970
             if now - lastT >= 0.5 {
-                t.speed = Int64(Double(pos - lastBytes) * 1000.0 / (now - lastT))
+                t.speed = Int64(Double(pos - lastBytes) / (now - lastT))   // now/lastT 是秒，别再 ×1000
                 lastT = now
                 lastBytes = pos
             }
@@ -585,6 +602,8 @@ final class TaskManager: ObservableObject {
         var lastBytes = pos
         var paceStart = lastT
         var paceBytes = pos
+        let streamer = HTTPStreamer()          // 整轮分块共用一个 session（keep-alive 复用连接）
+        defer { streamer.finish() }
         while pos < total {
             if t.cancelRequested { throw CanceledError() }
             if t.pauseRequested { throw PausedError() }
@@ -600,7 +619,6 @@ final class TaskManager: ObservableObject {
             var want = end - pos + 1
             var got: Int64 = 0
             var errHolder: Error? = nil
-            let streamer = HTTPStreamer()
             let code = try streamer.run(req) { data in
                 if errHolder != nil { return }
                 if t.cancelRequested { errHolder = CanceledError(); return }
@@ -613,7 +631,7 @@ final class TaskManager: ObservableObject {
                 t.done = pos
                 let now = Date().timeIntervalSince1970
                 if now - lastT >= 0.5 {
-                    t.speed = Int64(Double(pos - lastBytes) * 1000.0 / (now - lastT))
+                    t.speed = Int64(Double(pos - lastBytes) / (now - lastT))   // 秒单位，别 ×1000
                     lastT = now
                     lastBytes = pos
                 }

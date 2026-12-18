@@ -256,6 +256,7 @@ struct TransferPage: View {
         if running || paused {
             progText = Fmt.sizeB(t.done) + "/" + Fmt.sizeB(t.size)
             if st == BFTask.DOWNLOADING && t.speed > 0 { progText += "   " + fmtSpeed(t.speed) }
+            if !t.route.isEmpty { progText += "   · " + t.route }
             if paused { progText = "已暂停   " + progText }
         }
         var sub = ""
@@ -267,7 +268,7 @@ struct TransferPage: View {
             let f = DateFormatter()
             f.locale = Locale(identifier: "zh_CN")
             f.dateFormat = "MM-dd"
-            sub = Fmt.sizeB(t.size > 0 ? t.size : t.done) + " " + f.string(from: Date(timeIntervalSince1970: Double(ts) / 1000)) + " 下载到:Download ›"
+            sub = Fmt.sizeB(t.size > 0 ? t.size : t.done) + (t.route.isEmpty ? "" : " · " + t.route) + " " + f.string(from: Date(timeIntervalSince1970: Double(ts) / 1000)) + " 下载到:Download ›"
         case BFTask.QUEUED: sub = "等待中"
         case BFTask.PREPARING: sub = "获取快链中…"
         case BFTask.DOWNLOADING, BFTask.PAUSED: subShow = false
@@ -312,6 +313,7 @@ struct TransferPage: View {
                 }
             }
             .padding(.leading, 12)
+            Spacer(minLength: 0)
             if showCircle {
                 CircleCheck(checked: checked, size: 22)
                     .frame(width: 42, height: 46)
