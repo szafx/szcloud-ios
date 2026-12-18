@@ -211,9 +211,11 @@ struct PlayerScreen: View {
                         .gesture(dragGesture(geo.size))
                         .onTapGesture(count: 2) { core.mpv.togglePause() }
                         .onTapGesture(count: 1) { toggleControls() }
-                        .onLongPressGesture(minimumDuration: 0.4, maximumDistance: 40, pressing: { pressing in
-                            if pressing { startHoldSpeed() } else { endHoldSpeed() }
-                        }, perform: {})
+                        .onLongPressGesture(minimumDuration: 0.4, maximumDistance: 40, perform: {
+                            startHoldSpeed()
+                        }, onPressingChanged: { pressing in
+                            if !pressing { endHoldSpeed() }
+                        })
                 }
 
                 // 加载 / 缓冲 / 错误
@@ -458,10 +460,6 @@ struct PlayerScreen: View {
                             }
                         }
                         Spacer(minLength: 0)
-                        Icon(name: "ic_control_fullscreen", size: 22, tint: .white)
-                            .frame(width: 34, height: 34)
-                            .contentShape(Rectangle())
-                            .onTapGesture { rotateToggle() }
                     }
                     .padding(.horizontal, 10)
                 }
