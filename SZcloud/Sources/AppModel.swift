@@ -329,6 +329,8 @@ final class AppModel: ObservableObject {
     func toggleSelected(_ path: String) {
         if let i = selectedPaths.firstIndex(of: path) { selectedPaths.remove(at: i) }
         else { selectedPaths.append(path) }
+        // 取消勾选到空 → 退出多选（底部操作面板消失）
+        if selMode && selectedPaths.isEmpty { exitSelMode() }
     }
 
     func selectAllFiles() {
@@ -950,8 +952,9 @@ final class AppModel: ObservableObject {
 
     func localGoUp() {
         if localSearchShown { exitLocalSearch(); return }
-        let up = localCur.deletingLastPathComponent()
-        if up.path.hasPrefix(localRoot.path) || up.path == localRoot.path {
+        let root = localRoot.standardizedFileURL.path
+        let up = localCur.standardizedFileURL.deletingLastPathComponent()
+        if up.path == root || up.path.hasPrefix(root + "/") {
             localCur = up
             loadLocal()
         }

@@ -72,13 +72,21 @@ enum ArchiveUtil {
 
     final class ZipProgress: NSObject, SSZipArchiveDelegate {
         let cb: (Int64, Int64) -> Void
-        init(cb: @escaping (Int64, Int64) -> Void) { self.cb = cb }
+        let cancelCheck: () -> Bool
+        init(cb: @escaping (Int64, Int64) -> Void, cancelCheck: @escaping () -> Bool = { false }) {
+            self.cb = cb
+            self.cancelCheck = cancelCheck
+        }
         func zipArchiveProgressEvent(_ loaded: UInt64, total: UInt64) {
             cb(Int64(loaded), Int64(total))
         }
+        /// 取消：从这一刻起每个条目解压前返回 false → 快速跳过余下所有文件（等效中止）
+        func zipArchiveShouldUnzipFile(at fileIndex: Int, totalFiles: Int, archivePath: String, fileInfo: unz_file_info) -> Bool {
+            return !cancelCheck()
+        }
     }
 
-    /// 解压到 outDir。返回解出的文件数；密码错误/格式不支持抛 IOException
+    /// 解压到 outDir。返回解出的文件数；密码错误/格式不支持/已取消抛 IOException
     static func extract(_ archive: URL, _ outDir: URL, _ password: String?,
                         progress: ((Int, Int, String, Int64, Int64) -> Void)? = nil,
                         cancel: (() -> Bool)? = nil) throws -> Int {
@@ -86,20 +94,22 @@ enum ArchiveUtil {
         if kind == nil { kind = sniff(archive) }
         guard let kind = kind else { throw IOException("不支持的压缩格式（仅 zip / 7z）") }
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-        if kind == "zip" { return try extractZip(archive, outDir, password, progress) }
-        return try extract7z(archive, outDir, password, progress)
+        if kind == "zip" { return try extractZip(archive, outDir, password, progress, cancel) }
+        return try extract7z(archive, outDir, password, progress, cancel)
     }
 
     private static func extractZip(_ archive: URL, _ outDir: URL, _ password: String?,
-                                   _ progress: ((Int, Int, String, Int64, Int64) -> Void)?) throws -> Int {
+                                   _ progress: ((Int, Int, String, Int64, Int64) -> Void)?,
+                                   _ cancel: (() -> Bool)?) throws -> Int {
         var err: NSError? = nil
-        let dlg = ZipProgress { loaded, total in
+        let dlg = ZipProgress({ loaded, total in
             progress?(0, -1, "", loaded, total)
-        }
+        }, cancelCheck: { cancel?() ?? false })
         let pw: String? = (password?.isEmpty ?? true) ? nil : password
         let ok = SSZipArchive.unzipFile(atPath: archive.path, toDestination: outDir.path,
                                         preserveAttributes: true, overwrite: true,
                                         password: pw, error: &err, delegate: dlg)
+        if cancel?() == true { throw IOException("已取消") }
         if !ok {
             let m = err?.localizedDescription ?? "解压失败"
             throw IOException(m)
@@ -108,14 +118,35 @@ enum ArchiveUtil {
     }
 
     private static func extract7z(_ archive: URL, _ outDir: URL, _ password: String?,
-                                  _ progress: ((Int, Int, String, Int64, Int64) -> Void)?) throws -> Int {
+                                  _ progress: ((Int, Int, String, Int64, Int64) -> Void)?,
+                                  _ cancel: (() -> Bool)?) throws -> Int {
         do {
             let inStream = try InStream(path: try Path(archive.path))
             let decoder = try Decoder(stream: inStream, fileType: FileType.sevenZ, delegate: nil)
             if let pw = password, !pw.isEmpty { try decoder.setPassword(pw) }
             let opened = try decoder.open()
             if !opened { throw IOException("7z 打开失败") }
-            let done = try decoder.extract(to: try Path(outDir.path))
+            // 取消：轮询 cancel → decoder.abort()（线程安全，可中止 extract）
+            var finished = false
+            if let ck = cancel {
+                let th = Thread {
+                    while !finished {
+                        if ck() { try? decoder.abort(); break }
+                        Thread.sleep(forTimeInterval: 0.3)
+                    }
+                }
+                th.start()
+            }
+            let done: Bool
+            do {
+                done = try decoder.extract(to: try Path(outDir.path))
+            } catch {
+                finished = true
+                if cancel?() == true { throw IOException("已取消") }
+                throw error
+            }
+            finished = true
+            if cancel?() == true { throw IOException("已取消") }
             if !done { throw IOException("7z 解压失败") }
             return 0
         } catch let e as IOException {

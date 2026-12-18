@@ -133,10 +133,12 @@ struct LocalPage: View {
     private var localHeader: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                Icon(name: "ic_v_back", size: 24)
-                    .frame(width: 36, height: 32)
-                    .contentShape(Rectangle())
-                    .onTapGesture { M.localGoUp() }
+                Button(action: { M.localGoUp() }) {
+                    Icon(name: "ic_v_back", size: 24)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
                 if M.localSearchShown {
                     Text(crumbSearchText)
                         .font(.system(size: 16, weight: .bold))
@@ -378,6 +380,12 @@ struct LocalPage: View {
             Spacer(minLength: 0)
             CircleCheck(checked: checked, size: 22)
                 .frame(width: 38, height: 44)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    // 同安卓 LocalAdapter：正常态点圈=长按（进选择并选中），选择态=切换
+                    if M.localSelMode { M.toggleLocalSelected(f) }
+                    else { M.enterLocalSel(f) }
+                }
         }
         .padding(.leading, 14)
         .padding(.trailing, 10)
