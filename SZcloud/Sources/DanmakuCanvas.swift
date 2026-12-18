@@ -118,7 +118,7 @@ final class DanmakuCanvas: UIView {
         let dt = lastTick == 0 ? 0 : CGFloat(min(0.1, now - lastTick))
         lastTick = now
         guard enabled, !items.isEmpty, let ct = currentTime else { return }
-        let t = ct + Double(timeOffsetMs) / 1000.0
+        let t = ct() + Double(timeOffsetMs) / 1000.0
 
         // seek 检测：时间大幅跳变 → 重置重扫
         if abs(t - lastProcessed) > 1.5 || t < lastProcessed - 0.2 {

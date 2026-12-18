@@ -92,9 +92,6 @@ enum ArchiveUtil {
 
     private static func extractZip(_ archive: URL, _ outDir: URL, _ password: String?,
                                    _ progress: ((Int, Int, String, Int64, Int64) -> Void)?) throws -> Int {
-        if !SSZipArchive.isValidZipArchive(archive.path) {
-            throw IOException("不是有效的 zip 文件")
-        }
         var err: NSError? = nil
         let dlg = ZipProgress { loaded, total in
             progress?(0, -1, "", loaded, total)

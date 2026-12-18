@@ -127,6 +127,7 @@ enum DanmakuSettings {
 
 func clampf(_ v: Float, _ lo: Float, _ hi: Float) -> Float { min(max(v, lo), hi) }
 func clampInt(_ v: Int, _ lo: Int, _ hi: Int) -> Int { min(max(v, lo), hi) }
+func clamp<T: Comparable>(_ v: T, _ lo: T, _ hi: T) -> T { min(max(v, lo), hi) }
 
 /// 弹幕渲染配置（对齐 media3 ui.danmaku.DanmakuConfig 的字段语义）
 struct DanmakuConfig {

@@ -150,8 +150,8 @@ final class MPVController: ObservableObject {
                 refreshProperty(String(cString: p))
             }
         case MPV_EVENT_END_FILE:
-            if let ef = event.data?.assumingMemoryBound(to: mpv_event_end_file.self)?.pointee,
-               ef.reason == MPV_END_FILE_REASON_EOF {
+            if let p = event.data?.assumingMemoryBound(to: mpv_event_end_file.self),
+               p.pointee.reason == MPV_END_FILE_REASON_EOF {
                 DispatchQueue.main.async { self.eofCount &+= 1 }
             }
         default:

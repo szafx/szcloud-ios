@@ -1116,7 +1116,7 @@ struct DanmakuSearchSheet: View {
                 }
                 ScrollView {
                     VStack(spacing: 0) {
-                        ForEach(core.candidates) { c in
+                        ForEach(core.candidates, id: \.url) { c in
                             HStack(spacing: 0) {
                                 Text(c.displayName)
                                     .font(.system(size: 13, weight: c.selected ? .bold : .regular))
