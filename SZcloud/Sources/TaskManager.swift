@@ -116,7 +116,12 @@ final class TaskManager: ObservableObject {
             let t = queue.removeFirst()
             cond.unlock()
             t.queued = false
+            AudioKeepAlive.shared.start()   // 下载期间静音保活：退后台不被挂起（无感：音量 0 + 不写 NowPlaying）
             runTask(t)
+            cond.lock()
+            let idle = queue.isEmpty
+            cond.unlock()
+            if idle { AudioKeepAlive.shared.stop() }
         }
     }
 
