@@ -16,7 +16,6 @@ struct LocalPage: View {
     @ObservedObject var tick = Ticker.shared
     @State private var showSortMenu = false
     @State private var showMoreMenu = false
-    @State private var showOpsMenu = false
     @State private var imageRoute: ImageRoute? = nil
     @State private var textRoute: TextRoute? = nil
 
@@ -40,12 +39,11 @@ struct LocalPage: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            if showSortMenu || showMoreMenu || showOpsMenu {
+            if showSortMenu || showMoreMenu {
                 Color.black.opacity(0.001).ignoresSafeArea()
                     .onTapGesture {
                         showSortMenu = false
                         showMoreMenu = false
-                        showOpsMenu = false
                     }
                 if showSortMenu {
                     VStack {
@@ -81,21 +79,10 @@ struct LocalPage: View {
                     }
                     .padding(.top, 82)
                 }
-                if showOpsMenu {
-                    VStack {
-                        HStack {
-                            Spacer()
-                            AnchoredMenu(items: opsItems, checkedIndex: -1) { w in
-                                showOpsMenu = false
-                                pickOp(opsItems[w])
-                            }
-                            .padding(.trailing, 8)
-                        }
-                        Spacer()
-                    }
-                    .padding(.top, 52)
-                }
             }
+        }
+        .overlay(alignment: .bottom) {
+            if M.localSelMode { localSelBottomBar }
         }
         .fullScreenCover(item: $imageRoute) { r in ImageViewerScreen(url: r.url) }
         .fullScreenCover(item: $textRoute) { r in TextViewerScreen(url: r.url) }
@@ -263,12 +250,6 @@ struct LocalPage: View {
                 .foregroundColor(C.textMain)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity)
-            Text("操作 ▾")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundColor(C.link)
-                .padding(8)
-                .contentShape(Rectangle())
-                .onTapGesture { showOpsMenu = true }
             Text("全选")
                 .font(.system(size: 15))
                 .foregroundColor(C.link)
@@ -277,6 +258,34 @@ struct LocalPage: View {
                 .onTapGesture { M.localSelected = M.localItems.map { $0.path } }
         }
         .padding(.horizontal, 12)
+    }
+
+    /// 本地多选底部控制面板（网盘 selBottomBar 同款：双排 OpButton，图标+11sp 文字）
+    private var localSelBottomBar: some View {
+        let single = M.localSelected.count == 1
+        return VStack(spacing: 0) {
+            Hairline()
+            HStack(spacing: 0) {
+                OpButton(icon: "ic_op_share", label: "分享") { pickOp("分享") }
+                OpButton(icon: "ic_op_copy", label: "复制") { pickOp("复制") }
+                OpButton(icon: "ic_op_move", label: "移动") { pickOp("移动") }
+                OpButton(icon: "ic_ft_archive", label: "压缩为 zip") { pickOp("压缩为 zip") }
+            }
+            HStack(spacing: 0) {
+                OpButton(icon: "ic_v_transfer", label: "上传到网盘") { pickOp("上传到网盘") }
+                OpButton(icon: "ic_op_delete", label: "删除") { pickOp("删除") }
+                if single {
+                    OpButton(icon: "ic_op_rename", label: "重命名") { pickOp("重命名") }
+                    OpButton(icon: "ic_op_share", label: "导出到…") { pickOp("导出到…") }
+                    OpButton(icon: "ic_op_info", label: "属性") { pickOp("属性") }
+                } else {
+                    OpButton(icon: "ic_op_info", label: "属性") { pickOp("属性") }
+                    Color.clear.frame(maxWidth: .infinity).padding(.vertical, 8)
+                }
+            }
+        }
+        .frame(height: 116)
+        .background(Color.white)
     }
 
     private var clipBar: some View {
@@ -422,16 +431,6 @@ struct LocalPage: View {
         return 0
     }
 
-    private var opsItems: [String] {
-        let fs = M.localSelectedFiles()
-        var ops = ["分享", "复制", "移动", "压缩为 zip", "上传到网盘", "删除"]
-        if fs.count == 1 {
-            ops.append("导出到…")
-            ops.append("重命名")
-        }
-        ops.append("属性")
-        return ops
-    }
 
     private func pickOp(_ op: String) {
         let fs = M.localSelectedFiles()
