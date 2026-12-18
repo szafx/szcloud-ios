@@ -102,7 +102,7 @@ enum ArchiveUtil {
                                    _ progress: ((Int, Int, String, Int64, Int64) -> Void)?,
                                    _ cancel: (() -> Bool)?) throws -> Int {
         var err: NSError? = nil
-        let dlg = ZipProgress({ loaded, total in
+        let dlg = ZipProgress(cb: { loaded, total in
             progress?(0, -1, "", loaded, total)
         }, cancelCheck: { cancel?() ?? false })
         let pw: String? = (password?.isEmpty ?? true) ? nil : password
