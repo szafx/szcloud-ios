@@ -1,0 +1,126 @@
+name: Build iOS IPA (unsigned)
+
+# 生成未签名 IPA，供 TrollStore / LiveContainer / 个人签名 安装使用。
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 XcodeGen
+        run: brew install xcodegen
+
+      - name: 生成 Xcode 工程（project.yml → SZcloud.xcodeproj）
+        run: xcodegen generate
+
+      - name: CocoaPods install（MPVKit + ZIPFoundation）
+        run: pod install --repo-update
+
+      - name: 环境与工程信息
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcodebuild -workspace SZcloud.xcworkspace -list
+
+      - name: 编译（不签名，arm64，部署目标 16.0）
+        run: |
+          set -o pipefail
+          set +e
+          xcodebuild \
+            -workspace SZcloud.xcworkspace -scheme SZcloud \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=16.0 > xcodebuild.log 2>&1
+          rc=$?
+          set -e
+          if [ $rc -ne 0 ]; then
+            echo "==== 编译失败，关键错误 ===="
+            grep -nE "error:|Error:|BUILD FAILED|The following build commands failed" -A3 xcodebuild.log | tail -150 || true
+            echo "==== 最后 100 行 ===="
+            tail -100 xcodebuild.log
+            exit $rc
+          fi
+          tail -15 xcodebuild.log
+
+      - name: 归一化所有 Mach-O 最低系统版本到 16.0（vtool）
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "app=$APP"
+          export APP
+          python3 - <<'PY'
+          import os, struct, subprocess
+          root = os.environ['APP']
+          def patch(path):
+              with open(path, 'rb') as f:
+                  data = f.read()
+              if len(data) < 32 or data[:4] not in (bytes([0xCF,0xFA,0xED,0xFE]), bytes([0xCE,0xFA,0xED,0xFE])):
+                  return False
+              ncmds = struct.unpack_from('<I', data, 16)[0]
+              off = 32
+              for _ in range(ncmds):
+                  cmd, size = struct.unpack_from('<II', data, off)
+                  if cmd == 0x32:
+                      _, minos, sdk, _n = struct.unpack_from('<IIII', data, off + 8)
+                      if minos > (16 << 16 | 2 << 8):
+                          subprocess.run(['xcrun', 'vtool', '-set-build-version', 'ios', '16.0', '16.0', '-replace', '-output', path + '.vt', path], check=True)
+                          os.replace(path + '.vt', path)
+                          os.chmod(path, 0o755)
+                          print('patched:', path, 'was', f'{minos>>16}.{(minos>>8)&0xff}')
+                      return True
+                  off += size
+              return False
+          for dirpath, _, files in os.walk(root):
+              for n in files:
+                  p = os.path.join(dirpath, n)
+                  try:
+                      patch(p)
+                  except Exception as e:
+                      print('skip', p, e)
+          print('done')
+          PY
+
+      - name: 打包 IPA
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "app=$APP"
+          test -d "$APP"
+          rm -rf Payload szcloud-ios.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry szcloud-ios.ipa Payload
+          ls -lh szcloud-ios.ipa
+
+      - name: 上传编译日志（仅失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
+
+      - name: 上传 IPA 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: szcloud-ios-ipa
+          path: szcloud-ios.ipa
+
+      - name: 更新 latest-ipa 发行版
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest-ipa >/dev/null 2>&1 || gh release create latest-ipa --title "latest IPA" --notes "SZcloud iOS 未签名 IPA（最新构建）"
+          gh release upload latest-ipa szcloud-ios.ipa --clobber

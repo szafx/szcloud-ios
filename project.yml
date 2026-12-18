@@ -1,0 +1,45 @@
+name: SZcloud
+options:
+  bundleIdPrefix: com.szafx
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+settings:
+  base:
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_IDENTITY: ""
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGNING_ALLOWED: "NO"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+
+targets:
+  SZcloud:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: SZcloud/Sources
+      - path: SZcloud/Resources
+        buildPhase: resources
+        excludes:
+          - "nodejs-project.zip"
+      - path: SZcloud/Resources/nodejs-project.zip
+        buildPhase: resources
+        type: file
+    dependencies:
+      - framework: Vendor/NodeMobile.xcframework
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.szafx.bdfast
+        INFOPLIST_FILE: SZcloud/Info.plist
+        PRODUCT_NAME: SZcloud
+        MARKETING_VERSION: "1.2.0"
+        CURRENT_PROJECT_VERSION: "5"
+        GENERATE_INFOPLIST_FILE: "NO"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        OTHER_LDFLAGS: "$(inherited) -ObjC"

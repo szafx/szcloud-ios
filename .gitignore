@@ -1,0 +1,10 @@
+build/
+Pods/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+xcodebuild.log
+Payload/
+*.ipa
+.DS_Store
+__pycache__/
