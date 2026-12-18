@@ -1,0 +1,267 @@
+import Foundation
+import CryptoKit
+
+struct MD5 {
+    private var hasher = Insecure.MD5()
+    mutating func update(_ bytes: [UInt8]) { hasher.update(data: Data(bytes)) }
+    mutating func update(_ buf: [UInt8], _ off: Int, _ len: Int) {
+        if len <= 0 { return }
+        hasher.update(data: Data(buf[off..<(off + len)]))
+    }
+    func hex() -> String { hasher.finalize().map { String(format: "%02x", $0) }.joined() }
+}
+
+func sha1Hex(_ s: String) -> String {
+    let d = Insecure.SHA1.hash(data: Data(s.utf8))
+    return d.map { String(format: "%02x", $0) }.joined()
+}
+
+/// 「通用路线」= locatedownload 动态签名链（安卓 BaiduSign.java 的 1:1 移植）。
+/// 指纹尽量逼真：UA/channel 用固定的安卓设备指纹（对齐荣耀 30 上实测可用的参数）；
+/// deviceId 由本机持久化 UUID 派生（32 位大写 hex + "|0"，per-设备稳定）。
+enum BaiduSign {
+    static let APP_VERSION = "13.15.4"
+    static let SAPI_SIGN_KEY = "0c2d71b9d3aee3947c59a7480df05e85"
+    static let SAPI_UA = "tpl:netdisk;android_sapi_v9.0.0.0.3"
+
+    /// 通用路线单个 Range 请求的最大跨度（非会员 CDN 上限 4MB）
+    static let CHUNK: Int64 = 4 * 1024 * 1024
+
+    // ---- 会话级缓存 ----
+    private static let lock = NSLock()
+    private static var cacheBduss: String? = nil
+    private static var cacheUid: String? = nil
+    private static var cacheSecret: String? = nil
+    private static var cacheVip: String = ""
+    private static var cacheAt: TimeInterval = 0
+    private static let IDENTITY_TTL: TimeInterval = 30 * 60
+
+    private static var dlinkCache: [String: String] = [:]
+    private static var dlinkAt: [String: TimeInterval] = [:]
+    private static let DLINK_TTL: TimeInterval = 60 * 60
+
+    static func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        cacheBduss = nil; cacheUid = nil; cacheSecret = nil; cacheVip = ""; cacheAt = 0
+        dlinkCache.removeAll(); dlinkAt.removeAll()
+    }
+
+    // ---- 设备指纹 ----
+    static func model() -> String { "OXF-AN00" }
+    static func release() -> String { "10" }
+
+    static func appUa() -> String {
+        "netdisk;\(APP_VERSION);\(model());android-android;\(release());JSbridge4.4.0;jointBridge;1.1.0;"
+    }
+
+    static func channel() -> String {
+        "android_\(release())_\(model())_bd-netdisk_1"
+    }
+
+    /// deviceId：由本机持久化 UUID 派生（md5("bdfast|"+id).upper + "|0"）
+    static func deviceId() -> String {
+        var aid = Prefs.pString("uuid", "")
+        if aid.isEmpty {
+            aid = UUID().uuidString
+            Prefs.pSetString("uuid", aid)
+        }
+        return BaiduApi.md5Hex("bdfast|" + aid).uppercased() + "|0"
+    }
+
+    // ---- 基础工具 ----
+    static func md5Hex(_ s: String) -> String { BaiduApi.md5Hex(s) }
+
+    static func enc(_ s: String?) -> String {
+        let v = s ?? ""
+        let e = v.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? v
+        return e
+    }
+
+    static func sortedForm(_ data: [String: String]) -> String {
+        data.keys.sorted().map { "\(enc($0))=\(enc(data[$0] ?? ""))" }.joined(separator: "&")
+    }
+
+    static func rc4(_ key: [UInt8], _ data: [UInt8]) -> [UInt8] {
+        var s = [Int](0..<256)
+        var j = 0
+        for i in 0..<256 {
+            j = (j + s[i] + Int(key[i % key.count])) & 0xFF
+            s.swapAt(i, j)
+        }
+        var out = [UInt8](repeating: 0, count: data.count)
+        var i = 0; j = 0
+        for k in 0..<data.count {
+            i = (i + 1) & 0xFF
+            j = (j + s[i]) & 0xFF
+            s.swapAt(i, j)
+            out[k] = data[k] ^ UInt8(s[(s[i] + s[j]) & 0xFF])
+        }
+        return out
+    }
+
+    static func cookieVal(_ cookie: String?, _ name: String) -> String {
+        guard let cookie = cookie else { return "" }
+        for part in cookie.split(separator: ";") {
+            let t = part.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix(name + "=") { return String(t.dropFirst(name.count + 1)).trimmingCharacters(in: .whitespaces) }
+        }
+        return ""
+    }
+
+    private static func baseParams(_ devId: String, _ bdstoken: String) -> [String: String] {
+        var q: [String: String] = [:]
+        q["devuid"] = devId
+        q["cuid"] = devId
+        q["freeisp"] = "0"
+        q["queryfree"] = "2"
+        q["apn_id"] = "0_0"
+        q["app_id"] = "250528"
+        q["clienttype"] = "1"
+        q["version"] = APP_VERSION
+        q["channel"] = ""
+        q["bdstoken"] = bdstoken
+        return q
+    }
+
+    // ---- 主流程 ----
+
+    static func resolve(_ path: String) throws -> String {
+        let cookie = BaiduApi.cookie
+        let bduss = cookieVal(cookie, "BDUSS")
+        if bduss.isEmpty { throw IOException("Cookie 缺少 BDUSS") }
+        let devId = deviceId()
+
+        lock.lock()
+        if let cb = cacheBduss, cb != bduss {
+            cacheUid = nil; cacheSecret = nil; cacheVip = ""; cacheAt = 0
+            dlinkCache.removeAll(); dlinkAt.removeAll()
+        }
+        if let cached = dlinkCache[path], let at = dlinkAt[path], Date().timeIntervalSince1970 - at < DLINK_TTL {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        try ensureIdentity(cookie, bduss, devId)
+
+        lock.lock()
+        let uid = cacheUid ?? ""
+        let secret = cacheSecret ?? ""
+        let vip = cacheVip
+        lock.unlock()
+
+        let stamp = String(Int64(Date().timeIntervalSince1970))
+        let rand = sha1Hex(sha1Hex(bduss) + uid + secret + stamp + devId)
+
+        var q = baseParams(devId, md5Hex(bduss))
+        q["method"] = "locatedownload"
+        q["ver"] = "2.0"
+        q["check_blue"] = "1"
+        q["esl"] = "1"
+        q["dtype"] = "0"
+        q["ehps"] = "1"
+        q["path"] = path
+        q["channel"] = channel()
+        q["time"] = stamp
+        q["rand"] = rand
+        q["use"] = "1"
+        if !vip.isEmpty { q["vip"] = vip }
+
+        BaiduApi.apiThrottle()
+        let r = try BaiduApi.http("GET", "https://d.pcs.baidu.com/rest/2.0/pcs/file?" + sortedForm(q), ua: appUa())
+        guard let j = BaiduApi.jdict(r.body) else { throw IOException("locatedownload 响应异常 (HTTP \(r.code))") }
+        let ec = BaiduApi.i(j, "errno", BaiduApi.i(j, "error_code", 0))
+        if ec != 0 {
+            var msg = BaiduApi.s(j, "error_msg")
+            if msg.isEmpty { msg = BaiduApi.s(j, "errmsg") }
+            throw IOException("locatedownload errno=\(ec): \(msg)")
+        }
+        var best = ""
+        if let urls = BaiduApi.jarr(j["urls"]) {
+            for it in urls {
+                guard let o = BaiduApi.jdict(it) else { continue }
+                if BaiduApi.i(o, "encrypt", 0) != 0 { continue }
+                let u = BaiduApi.s(o, "url")
+                if u.isEmpty { continue }
+                if u.hasPrefix("https://") && u.contains("baidupcs.com") { best = u; break }
+                if best.isEmpty && u.hasPrefix("https://") { best = u }
+            }
+        }
+        if best.isEmpty { throw IOException("locatedownload 无可用直链") }
+        lock.lock()
+        dlinkCache[path] = best
+        dlinkAt[path] = Date().timeIntervalSince1970
+        lock.unlock()
+        return best
+    }
+
+    private static func ensureIdentity(_ cookie: String, _ bduss: String, _ devId: String) throws {
+        lock.lock()
+        if cacheBduss == bduss, cacheUid != nil, cacheSecret != nil, Date().timeIntervalSince1970 - cacheAt < IDENTITY_TTL {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        // 1) SAPI getuinfo → uid
+        var f: [String: String] = [:]
+        f["bduss"] = bduss
+        f["client"] = "android"
+        f["tpl"] = "netdisk"
+        f["appid"] = "1"
+        f["app_version"] = APP_VERSION
+        f["sdk_version"] = "9.0.0.0.3"
+        f["sdkversion"] = "9.0.0.0.3"
+        f["clientid"] = devId
+        f["cuid"] = devId
+        f["sig"] = md5Hex(sortedForm(f) + "&sign_key=" + SAPI_SIGN_KEY)
+        BaiduApi.apiThrottle()
+        let r1 = try BaiduApi.http("POST", "https://passport.baidu.com/v2/sapi/center/getuinfo",
+                                   ua: SAPI_UA, postBody: sortedForm(f), timeout: 20)
+        guard let j = BaiduApi.jdict(r1.body) else { throw IOException("SAPI 响应异常 (HTTP \(r1.code))") }
+        var uid = BaiduApi.s(j, "uid")
+        if uid.isEmpty { uid = BaiduApi.s(j, "userid") }
+        if uid.isEmpty { throw IOException("SAPI 未返回 uid (code=\(BaiduApi.i(j, "code", -1)))") }
+
+        // 2) vip_type（取不到则省略）
+        var vip = ""
+        do {
+            var q = baseParams(devId, md5Hex(bduss))
+            q["method"] = "uinfo"
+            BaiduApi.apiThrottle()
+            let rv = try BaiduApi.http("GET", "https://pan.baidu.com/rest/2.0/xpan/nas?" + sortedForm(q), ua: appUa(), timeout: 20)
+            if let jv = BaiduApi.jdict(rv.body) {
+                let v = BaiduApi.s(jv, "vip_type")
+                if v == "0" || v == "1" || v == "2" { vip = v }
+            }
+        } catch { }
+
+        // 3) report/user → uinfo → RC4(uid) 解 secret
+        var q = baseParams(devId, md5Hex(bduss))
+        q["channel"] = channel()
+        q["action"] = "ANDROID_ACTIVE_FRONTDESK"
+        q["timestamp"] = String(Int64(Date().timeIntervalSince1970 * 1000))
+        if !vip.isEmpty { q["vip"] = vip }
+        BaiduApi.apiThrottle()
+        let r2 = try BaiduApi.http("GET", "https://pan.baidu.com/api/report/user?" + sortedForm(q), ua: appUa(), timeout: 20)
+        guard let j2 = BaiduApi.jdict(r2.body) else { throw IOException("report/user 响应异常 (HTTP \(r2.code))") }
+        let encUinfo = BaiduApi.s(j2, "uinfo")
+        if encUinfo.isEmpty { throw IOException("report/user 未返回 uinfo") }
+        var secret = ""
+        do {
+            guard let raw = Data(base64Encoded: encUinfo, options: .ignoreUnknownCharacters) else { throw IOException("b64") }
+            let out = rc4(Array(uid.utf8), [UInt8](raw))
+            secret = String(bytes: out, encoding: .utf8) ?? ""
+        } catch {
+            throw IOException("uinfo 解密失败")
+        }
+
+        lock.lock()
+        cacheBduss = bduss
+        cacheUid = uid
+        cacheSecret = secret
+        cacheVip = vip
+        cacheAt = Date().timeIntervalSince1970
+        lock.unlock()
+    }
+}

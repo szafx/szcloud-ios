@@ -1,8 +1,10 @@
 import SwiftUI
-import MPVKit
+import UIKit
 
 @main
 struct SZcloudApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+
     var body: some Scene {
         WindowGroup {
             ContentView()
@@ -10,14 +12,12 @@ struct SZcloudApp: App {
     }
 }
 
-struct ContentView: View {
-    var body: some View {
-        VStack(spacing: 12) {
-            Text("SZcloud").font(.title).bold()
-            Text("iOS 版骨架 · M0").foregroundColor(.secondary)
-            Text("mpv api: \(String(mpv_client_api_version())).\(String(mpv_client_api_version() >> 16))")
-                .font(.footnote)
-                .foregroundColor(.secondary)
-        }
+/// 方向控制：主界面竖屏；播放器内切横屏（AppDelegate.orientationMask + requestGeometryUpdate）
+class AppDelegate: NSObject, UIApplicationDelegate {
+    static var orientationMask: UIInterfaceOrientationMask = .portrait
+
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        AppDelegate.orientationMask
     }
 }

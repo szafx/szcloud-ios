@@ -26,7 +26,7 @@ jobs:
       - name: 生成 Xcode 工程（project.yml → SZcloud.xcodeproj）
         run: xcodegen generate
 
-      - name: CocoaPods install（MPVKit + ZIPFoundation）
+      - name: CocoaPods install（MPVKit + SSZipArchive + PLzmaSDK）
         run: pod install --repo-update
 
       - name: 环境与工程信息

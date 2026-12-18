@@ -1,0 +1,315 @@
+import SwiftUI
+
+/// 我的页（复刻安卓 pageMine：头像/空间卡/资产卡/领取加速券/账号状态/设置/检查更新/关于/退出登录）
+struct MinePage: View {
+    @ObservedObject var M = AppModel.shared
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("我的")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(C.textMain)
+                    .padding(.leading, 16)
+                    .padding(.top, 12)
+
+                // 头像 + 用户名 + 登录/切换账号
+                HStack(spacing: 0) {
+                    ZStack {
+                        Circle().fill(Color(hex: 0xEEF3FB)).frame(width: 56, height: 56)
+                        Icon(name: "ic_nav_mine", size: 30)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(displayName)
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(C.textMain)
+                        Text(M.loggedIn ? "百度网盘账号" : "登录后即可浏览网盘与下载")
+                            .font(.system(size: 11))
+                            .foregroundColor(C.textSub)
+                    }
+                    .padding(.leading, 14)
+                    Spacer(minLength: 0)
+                    Text(M.loggedIn ? "切换账号" : "登录")
+                        .font(.system(size: 13))
+                        .foregroundColor(C.link)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(C.btnLight)
+                        .clipShape(RoundedCornerShape(radius: 24, corners: [.topLeft, .bottomLeft, .topRight, .bottomRight]))
+                        .contentShape(Rectangle())
+                        .onTapGesture { M.showLogin = true }
+                }
+                .padding(18)
+
+                if M.loggedIn { spaceCard }
+                if M.loggedIn { assetsBox }
+
+                Rectangle().fill(C.sectionGray).frame(height: 6)
+
+                couponRow
+
+                Hairline().padding(.leading, 50)
+                riskRow
+                Hairline().padding(.leading, 50)
+                settingsRow
+                Hairline().padding(.leading, 50)
+                updateRow
+                Hairline().padding(.leading, 50)
+                aboutRow
+                if M.loggedIn { logoutRow }
+                Color.clear.frame(height: 30)
+            }
+        }
+        .background(Color.white)
+    }
+
+    private var displayName: String {
+        if !M.loggedIn { return "未登录" }
+        if let u = M.mineUser, !u.isEmpty { return u }
+        return "已登录"
+    }
+
+    // MARK: - 网盘空间卡
+
+    private var spaceCard: some View {
+        Group {
+            if let q = M.mineQuota, q.count >= 2, q[1] > 0 {
+                let used = q[0]
+                let total = q[1]
+                let pct = Int(min(100, used * 100 / total))
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("网盘空间")
+                            .font(.system(size: 13))
+                            .foregroundColor(C.textMid)
+                        Spacer()
+                        Text("已用 \(pct)%")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(C.link)
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 2).fill(C.progressTrack).frame(height: 4)
+                            RoundedRectangle(cornerRadius: 2).fill(Color(hex: 0x2E8FFF))
+                                .frame(width: max(0, geo.size.width * CGFloat(min(1000, used * 1000 / total)) / 1000.0), height: 4)
+                        }
+                    }
+                    .frame(height: 4)
+                    .padding(.top, 8)
+                    HStack {
+                        Text("已用 " + Fmt.sizeB(used) + " / 共 " + Fmt.sizeB(total))
+                            .font(.system(size: 12))
+                            .foregroundColor(C.textSub)
+                        Spacer()
+                        Text("剩余 " + Fmt.sizeB(max(0, total - used)))
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(C.textMain)
+                    }
+                    .padding(.top, 8)
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 16)
+            }
+        }
+    }
+
+    // MARK: - 我的资产卡
+
+    @ViewBuilder
+    private var assetsBox: some View {
+        let valid = M.validAssets(M.mineAssets)
+        let validCount = valid.reduce(0) { $0 + $1.count }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("我的资产")
+                    .font(.system(size: 13))
+                    .foregroundColor(C.textMid)
+                Spacer()
+                Text(valid.isEmpty ? "" : "可用 \(validCount) 张")
+                    .font(.system(size: 12))
+                    .foregroundColor(C.textSub)
+            }
+            if valid.isEmpty {
+                Text("暂无可用资产")
+                    .font(.system(size: 13))
+                    .foregroundColor(C.textSub)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+            } else {
+                let df = DateFormatter()
+                let _ = df.setup("yyyy-MM-dd")
+                ForEach(Array(valid.enumerated()), id: \.offset) { _, a in
+                    HStack(spacing: 0) {
+                        Text(a.name)
+                            .font(.system(size: 14))
+                            .foregroundColor(C.textMain)
+                            .lineLimit(1)
+                        Text(" ×\(a.count)")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(C.link)
+                        Spacer(minLength: 4)
+                        Text(a.expireEnd > 0 ? df.string(from: Date(timeIntervalSince1970: Double(a.expireEnd))) + " 到期" : "长期有效")
+                            .font(.system(size: 11))
+                            .foregroundColor(C.textSub)
+                        if a.name.contains("极速下载券") {
+                            Text("使用")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(C.link)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3)
+                                .background(C.btnLight)
+                                .clipShape(RoundedCornerShape(radius: 24, corners: [.topLeft, .bottomLeft, .topRight, .bottomRight]))
+                                .padding(.leading, 8)
+                                .contentShape(Rectangle())
+                                .onTapGesture { M.useSpeedTicket(a.name) }
+                        }
+                    }
+                    .padding(.top, 7)
+                    .padding(.bottom, 3)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 12)
+    }
+
+    // MARK: - 领取加速券 / 账号状态
+
+    private var couponRow: some View {
+        HStack(spacing: 0) {
+            Icon(name: "ic_v_transfer", size: 20, tint: Color(hex: 0x4097FF))
+            Text("领取加速券")
+                .font(.system(size: 15))
+                .foregroundColor(C.textMain)
+                .padding(.leading, 12)
+            Spacer()
+            Text(M.couponStatusText)
+                .font(.system(size: 13))
+                .foregroundColor(Color(hex: M.couponStatusColor))
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 14)
+        .frame(height: 52)
+        .contentShape(Rectangle())
+        .onTapGesture { M.showCouponDialog() }
+    }
+
+    private var riskColor: Color {
+        switch M.mineRiskCode {
+        case "ok": return C.teal
+        case "limited": return C.orange
+        case "invalid", "banned": return C.redErr
+        default: return C.textSub
+        }
+    }
+
+    private var riskRow: some View {
+        HStack(spacing: 0) {
+            Icon(name: "ic_v_check", size: 20, tint: C.teal)
+            Text("账号状态")
+                .font(.system(size: 15))
+                .foregroundColor(C.textMain)
+                .padding(.leading, 12)
+            Spacer()
+            Text(M.mineRiskText)
+                .font(.system(size: 13))
+                .foregroundColor(riskColor)
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 14)
+        .frame(height: 52)
+        .contentShape(Rectangle())
+        .onTapGesture { M.checkAccountAsync(true) }
+    }
+
+    // MARK: - 设置 / 检查更新 / 关于 / 退出
+
+    private var settingsRow: some View {
+        HStack(spacing: 0) {
+            Icon(name: "ic_v_settings", size: 20)
+            Text("设置")
+                .font(.system(size: 15))
+                .foregroundColor(C.textMain)
+                .padding(.leading, 12)
+            Spacer()
+            Text("›")
+                .font(.system(size: 18))
+                .foregroundColor(C.textLight)
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 14)
+        .frame(height: 52)
+        .contentShape(Rectangle())
+        .onTapGesture { M.sheet = .settings }
+    }
+
+    private var updateRow: some View {
+        HStack(spacing: 0) {
+            Icon(name: "ic_v_refresh", size: 20)
+            Text("检查更新")
+                .font(.system(size: 15))
+                .foregroundColor(C.textMain)
+                .padding(.leading, 12)
+            Spacer()
+            Text("v" + UpdateManager.APP_VERSION_NAME)
+                .font(.system(size: 12))
+                .foregroundColor(C.textSub)
+            Text("›")
+                .font(.system(size: 18))
+                .foregroundColor(C.textLight)
+                .padding(.leading, 6)
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 14)
+        .frame(height: 52)
+        .contentShape(Rectangle())
+        .onTapGesture { UpdateManager.checkUpdate(showUpToDate: true) }
+    }
+
+    private var aboutRow: some View {
+        HStack(spacing: 0) {
+            Icon(name: "ic_op_info", size: 20)
+            Text("关于 SZcloud")
+                .font(.system(size: 15))
+                .foregroundColor(C.textMain)
+                .padding(.leading, 12)
+            Spacer()
+            Text("›")
+                .font(.system(size: 18))
+                .foregroundColor(C.textLight)
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 14)
+        .frame(height: 52)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            M.alert = AlertKind(
+                title: "关于 SZcloud",
+                message: "SZcloud v\(UpdateManager.APP_VERSION_NAME)\n\n百度网盘文件浏览、快速下载（多媒体路线 / 通用路线）、上传、解压与本地文件管理。",
+                confirm: "好", cancel: nil, onConfirm: nil)
+        }
+    }
+
+    private var logoutRow: some View {
+        HStack(spacing: 0) {
+            Icon(name: "ic_op_delete", size: 20)
+            Text("退出登录")
+                .font(.system(size: 15))
+                .foregroundColor(C.red)
+                .padding(.leading, 12)
+            Spacer()
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 14)
+        .frame(height: 52)
+        .contentShape(Rectangle())
+        .onTapGesture { M.confirmLogout() }
+    }
+}
+
+private extension DateFormatter {
+    func setup(_ fmt: String) {
+        locale = Locale(identifier: "zh_CN")
+        dateFormat = fmt
+    }
+}
