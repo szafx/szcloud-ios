@@ -94,13 +94,13 @@ final class AudioKeepAlive {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
     }
 
-    private func u16(_ v: UInt16) -> Data {
-        var x = v.littleEndian
+    private func u16(_ v: Int) -> Data {
+        var x = UInt16(truncatingIfNeeded: v).littleEndian
         return Data(bytes: &x, count: 2)
     }
 
-    private func u32(_ v: UInt32) -> Data {
-        var x = v.littleEndian
+    private func u32(_ v: Int) -> Data {
+        var x = UInt32(truncatingIfNeeded: v).littleEndian
         return Data(bytes: &x, count: 4)
     }
 }
