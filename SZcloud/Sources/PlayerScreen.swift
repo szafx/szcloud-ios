@@ -676,8 +676,16 @@ struct PlayerScreen: View {
 
     private func forceOrientation(_ mask: UIInterfaceOrientationMask) {
         AppDelegate.orientationMask = mask
-        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+        // iOS 16：改完 supported 之后必须通知 UIKit 重新询问，再 requestGeometryUpdate，否则用旧缓存拒绝
+        for sc in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            for w in sc.windows {
+                var vc: UIViewController? = w.rootViewController
+                while let v = vc {
+                    v.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    vc = v.presentedViewController
+                }
+            }
+            sc.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
         }
     }
 

@@ -74,6 +74,7 @@ final class AppModel: ObservableObject {
 
     // ---------- 我的页 ----------
     @Published var mineUser: String? = nil
+    @Published var mineUserPhoto: String? = nil
     @Published var mineQuota: [Int64]? = nil
     @Published var mineAssets: [BaiduApi.Asset]? = nil
     @Published var mineAt: TimeInterval = 0
@@ -624,6 +625,8 @@ final class AppModel: ObservableObject {
         let ck = BaiduApi.md5Hex(BaiduApi.cookie.isEmpty ? "" : BaiduApi.cookie)
         if (o["ck"] as? String ?? "") != ck { return }
         mineUser = (o["user"] as? String) ?? ""
+        let ph = (o["photo"] as? String) ?? ""
+        mineUserPhoto = ph.isEmpty ? nil : ph
         if let used = o["used"] as? NSNumber, let total = o["total"] as? NSNumber {
             mineQuota = [used.int64Value, total.int64Value]
         }
@@ -642,6 +645,7 @@ final class AppModel: ObservableObject {
         var o: [String: Any] = [:]
         o["ck"] = BaiduApi.md5Hex(BaiduApi.cookie.isEmpty ? "" : BaiduApi.cookie)
         o["user"] = mineUser ?? ""
+        o["photo"] = mineUserPhoto ?? ""
         if let q = mineQuota { o["used"] = q[0]; o["total"] = q[1] }
         if let assets = mineAssets {
             o["assets"] = assets.map { ["n": $0.name, "c": $0.count, "e": $0.expireEnd, "s": $0.status] as [String: Any] }
@@ -654,6 +658,7 @@ final class AppModel: ObservableObject {
 
     func clearMineCache() {
         mineUser = nil
+        mineUserPhoto = nil
         mineQuota = nil
         mineAssets = nil
         mineAt = 0
@@ -676,8 +681,11 @@ final class AppModel: ObservableObject {
         DispatchQueue.global().async {
             var any = false
             var name: String? = nil
-            let n = BaiduApi.getUsername()
+            var photo: String? = nil
+            let prof = BaiduApi.getUserProfile()
+            let n = prof.name
             if !n.isEmpty { name = n; any = true }
+            if !prof.photo.isEmpty { photo = prof.photo }
             var q: [Int64]? = nil
             do { q = try BaiduApi.getQuota(); any = true } catch { }
             var assets: [BaiduApi.Asset]? = nil
@@ -685,6 +693,7 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async {
                 self.mineLoading = false
                 if let name = name, !name.isEmpty { self.mineUser = name }
+                if let photo = photo { self.mineUserPhoto = photo }
                 if let q = q { self.mineQuota = q }
                 if let a = assets { self.mineAssets = a }
                 if any { self.mineAt = Date().timeIntervalSince1970 }

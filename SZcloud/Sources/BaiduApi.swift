@@ -557,6 +557,18 @@ enum BaiduApi {
         return ""
     }
 
+    /// 用户名 + 头像 URL（一次请求：gettemplatevariable fields=[username,photo]）
+    static func getUserProfile() -> (name: String, photo: String) {
+        do {
+            apiThrottle()
+            let r = try http("GET", "https://pan.baidu.com/api/gettemplatevariable?fields=%5B%22username%22%2C%22photo%22%5D", ua: UA_WEB, referer: "https://pan.baidu.com/", timeout: 20)
+            if let j = jdict(r.body), let res = jdict(j["result"]) {
+                return (s(res, "username"), s(res, "photo"))
+            }
+        } catch { }
+        return ("", "")
+    }
+
     /// 风控探测（/api/list 探针）→ (状态码, 说明)
     static func checkAccount() -> (String, String) {
         do {

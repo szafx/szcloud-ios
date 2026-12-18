@@ -16,9 +16,21 @@ struct MinePage: View {
                 // 头像 + 用户名 + 登录/切换账号
                 HStack(spacing: 0) {
                     ZStack {
-                        Circle().fill(Color(hex: 0xEEF3FB)).frame(width: 56, height: 56)
-                        Icon(name: "ic_nav_mine", size: 30)
+                        Circle().fill(Color(hex: 0xEEF3FB))
+                        if let p = M.mineUserPhoto, !p.isEmpty, let u = URL(string: p) {
+                            AsyncImage(url: u) { phase in
+                                if let img = phase.image {
+                                    img.resizable().scaledToFill()
+                                } else {
+                                    Icon(name: "ic_nav_mine", size: 30)
+                                }
+                            }
+                        } else {
+                            Icon(name: "ic_nav_mine", size: 30)
+                        }
                     }
+                    .frame(width: 56, height: 56)
+                    .clipShape(Circle())
                     VStack(alignment: .leading, spacing: 3) {
                         Text(displayName)
                             .font(.system(size: 18, weight: .bold))
