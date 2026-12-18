@@ -301,20 +301,28 @@ final class TaskManager: ObservableObject {
             }
             t.status = BFTask.PREPARING
             t.note = ""
-            t.route = ""
+            let savedRoute = t.route          // 上次已确定的路线标签（空 = 首次）
             persist()
             bump()
 
             let video = BaiduApi.isVideoName(t.name)
             var resolved: Resolved? = nil
-            // 续传中的非视频任务（有 .part）不再试 dlna 探测：dlna 对非媒体必被拒，
-            // 且探测下载若收到 200 会把断点 .part truncate 重下（今天 172MB→0 就是这么来的）
-            var partSize: Int64 = 0
-            let pn = t.saveName.isEmpty ? t.name : t.saveName
-            if let a = try? FileManager.default.attributesOfItem(atPath: downloadDir().appendingPathComponent(pn + ".part").path)[.size] as? NSNumber {
-                partSize = a.int64Value
+            // 路线决策：有标签 → 按标签路线走（续传/重试不再重新探测）；
+            // 首次（无标签）才探：视频必试 dlna；非视频在本会话未被拒过时探一次
+            // （有 .part 续传的跳过 dlna：非媒体必被拒，探测还可能在 200 时把 .part 清空重下）
+            var tryDlna: Bool
+            if savedRoute == TaskManager.ROUTE_FAST {
+                tryDlna = true
+            } else if savedRoute == TaskManager.ROUTE_GENERAL || savedRoute == TaskManager.ROUTE_PLAIN {
+                tryDlna = false
+            } else {
+                var partSize: Int64 = 0
+                let pn = t.saveName.isEmpty ? t.name : t.saveName
+                if let a = try? FileManager.default.attributesOfItem(atPath: downloadDir().appendingPathComponent(pn + ".part").path)[.size] as? NSNumber {
+                    partSize = a.int64Value
+                }
+                tryDlna = video || (!dlnaNonMediaBlocked && partSize == 0)
             }
-            let tryDlna = video || (!dlnaNonMediaBlocked && partSize == 0)
             if tryDlna {
                 do {
                     resolved = try resolveFastDlink(t)
@@ -333,6 +341,7 @@ final class TaskManager: ObservableObject {
             var done = false
             if let rr = resolved {
                 t.route = TaskManager.ROUTE_FAST
+                persist()
                 r = rr
                 do {
                     try download(t, dlink: rr.dlink, chunk: 0, ua: BaiduApi.UA_DL)
@@ -346,6 +355,7 @@ final class TaskManager: ObservableObject {
             if !done {
                 do {
                     t.route = TaskManager.ROUTE_GENERAL
+                    persist()
                     let glink = try BaiduSign.resolve(t.path)
                     try download(t, dlink: glink, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
                     done = true
@@ -355,6 +365,7 @@ final class TaskManager: ObservableObject {
                     if t.fsId > 0 {
                         t.route = TaskManager.ROUTE_PLAIN
                         t.note = "通用路线失败 → 普通通道（慢）"
+                        persist()
                         let links = try BaiduApi.fileMetasDlink(t.fsId)
                         try download(t, dlink: links, chunk: 0, ua: BaiduApi.UA_DL)
                         done = true
