@@ -1,0 +1,540 @@
+import Foundation
+import CryptoKit
+import CommonCrypto
+
+/// 「PCDN通道」：复刻官方客户端「优化速率」的 bcsp2p 边缘节点多源直拉（安卓 PcdnClient.java 的 1:1 移植）。
+/// 链路：cms/fgid → query_peer（/seed 调度，AES-128-ECB 帧，key=MD5(ts||cmd)）
+///      → POST /pop/tpdata 512KB 块（Content-Crc 校验）→ locatedownload(eck=1) 取内容密钥
+///      → AES-256-CTR 逐 8KB slice 解密（key_i=SHA256(keyHex+i)，ctr_i=SHA256(ivHex+i)[:16]）。
+/// 实测 ~2-3MB/s（免券）。服务端不校验 token/uk（常量即可），与账号/本机共享带宽无关。
+/// 全部字段/算法来自 2026-12-19 PoC（_会话\2026-12-19_pcdn_poc\pcdn_client.py，字节级验证过）。
+enum PcdnClient {
+    static let BLOCK: Int64 = 524288
+    static let SEED_HOST = "nj.t.bcsp2p.baidu.com"
+    static let P2SP_UA = "netdisk;P2SP;3.0.20.234;netdisk;8.11.7.101;PC;PC-Windows;10.0.26200;WindowsBaiduYunGuanJia"
+    static let TPDATA_TOKEN = "BDIMXV2-O_FBE4CB0D8A794195B7ACC81F48A4961D-C_0-D_E823_8FA6_BF53_0001_001B_444A_456D_1180.-M_BCFCE7067486-V_C24244B9"
+    static let SDK_VERSION = "3.0.20.234"
+    static let PEERID: [UInt8] = hex("d8012fd519135d3fae658c0c5070a726")
+    static let IPV6_PUBLIC: [UInt8] = hex("24098a282edc04c4ad63efae93939abd")
+    static let IPV6_PORT: UInt64 = 8793
+    static let INTERNAL_IP: UInt64 = 0x6F00A8C0
+    static let TP_F16: UInt64 = 3989418688
+    static let TP_F17: UInt64 = 3948775256
+
+    // MARK: - 基础工具
+
+    static func hex(_ s: String) -> [UInt8] {
+        var out: [UInt8] = []
+        var i = s.startIndex
+        while i < s.endIndex, let j = s.index(i, offsetBy: 2, limitedBy: s.endIndex) {
+            out.append(UInt8(s[i..<j], radix: 16) ?? 0)
+            i = j
+        }
+        return out
+    }
+
+    static func hexStr(_ b: [UInt8]) -> String {
+        b.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static let crcTable: [UInt32] = {
+        var t = [UInt32](repeating: 0, count: 256)
+        for i in 0..<256 {
+            var c = UInt32(i)
+            for _ in 0..<8 { c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1) }
+            t[i] = c
+        }
+        return t
+    }()
+
+    static func crc32(_ b: [UInt8]) -> UInt32 {
+        var c: UInt32 = 0xFFFFFFFF
+        for x in b { c = crcTable[Int((c ^ UInt32(x)) & 0xFF)] ^ (c >> 8) }
+        return c ^ 0xFFFFFFFF
+    }
+
+    static func crc32(_ d: Data) -> UInt32 { crc32([UInt8](d)) }
+
+    static func md5(_ b: [UInt8]) -> [UInt8] { Array(Insecure.MD5.hash(data: Data(b))) }
+    static func sha256(_ s: String) -> [UInt8] { Array(SHA256.hash(data: Data(s.utf8))) }
+
+    private static func be32(_ a: inout [UInt8], _ off: Int, _ v: UInt32) {
+        a[off] = UInt8((v >> 24) & 0xff); a[off + 1] = UInt8((v >> 16) & 0xff)
+        a[off + 2] = UInt8((v >> 8) & 0xff); a[off + 3] = UInt8(v & 0xff)
+    }
+
+    private static func le32(_ a: inout [UInt8], _ off: Int, _ v: UInt32) {
+        a[off] = UInt8(v & 0xff); a[off + 1] = UInt8((v >> 8) & 0xff)
+        a[off + 2] = UInt8((v >> 16) & 0xff); a[off + 3] = UInt8((v >> 24) & 0xff)
+    }
+
+    // MARK: - AES（CommonCrypto）
+
+    /// AES-128-ECB（seed 帧；16 字节对齐，调用方自己 pad/unpad）
+    static func aesEcb(_ data: [UInt8], key: [UInt8], encrypt: Bool) -> [UInt8]? {
+        guard data.count % 16 == 0, !data.isEmpty else { return nil }
+        var out = [UInt8](repeating: 0, count: data.count)
+        var moved = 0
+        let st: CCCryptorStatus = key.withUnsafeBytes { kp in
+            data.withUnsafeBytes { ip in
+                out.withUnsafeMutableBytes { op in
+                    CCCrypt(CCOperation(encrypt ? kCCEncrypt : kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionECBMode),
+                            kp.baseAddress, key.count, nil,
+                            ip.baseAddress, data.count,
+                            op.baseAddress, out.count, &moved)
+                }
+            }
+        }
+        guard st == CCCryptorStatus(kCCSuccess), moved == data.count else { return nil }
+        return out
+    }
+
+    /// AES-256-CTR：16B counter 大端自增；skip = 先丢弃的 keystream 字节数（清 slice 内偏移）
+    static func aesCtr(key: [UInt8], ctr: [UInt8], data: [UInt8], skip: Int) -> [UInt8]? {
+        var ref: CCCryptorRef?
+        let st: CCCryptorStatus = ctr.withUnsafeBytes { ivp in
+            key.withUnsafeBytes { kp in
+                CCCryptorCreateWithMode(CCOperation(kCCDecrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES),
+                                        CCPadding(ccNoPadding), ivp.baseAddress, kp.baseAddress, key.count,
+                                        nil, 0, 0, CCModeOptions(kCCModeOptionCTR_BE), &ref)
+            }
+        }
+        guard st == CCCryptorStatus(kCCSuccess), let cryptor = ref else { return nil }
+        defer { CCCryptorRelease(cryptor) }
+        if skip > 0 {
+            let zeros = [UInt8](repeating: 0, count: skip)
+            var junk = [UInt8](repeating: 0, count: skip)
+            var moved = 0
+            _ = zeros.withUnsafeBytes { ip in
+                junk.withUnsafeMutableBytes { op in
+                    CCCryptorUpdate(cryptor, ip.baseAddress, skip, op.baseAddress, skip, &moved)
+                }
+            }
+        }
+        var out = [UInt8](repeating: 0, count: data.count)
+        var moved = 0
+        let st2: CCCryptorStatus = data.withUnsafeBytes { ip in
+            out.withUnsafeMutableBytes { op in
+                CCCryptorUpdate(cryptor, ip.baseAddress, data.count, op.baseAddress, data.count, &moved)
+            }
+        }
+        guard st2 == CCCryptorStatus(kCCSuccess), moved == data.count else { return nil }
+        return out
+    }
+
+    // MARK: - seed 帧（/seed 调度）
+
+    static func seedEncode(_ payload: [UInt8], ts: UInt32, seq: UInt32, cmd: UInt32 = 0x100008) -> [UInt8]? {
+        let pad = 16 - (payload.count % 16)
+        let pt = payload + [UInt8](repeating: UInt8(pad), count: pad)
+        var hdr = [UInt8](repeating: 0, count: 32)
+        be32(&hdr, 4, ts)
+        be32(&hdr, 8, cmd)
+        hdr[0x0c] = 1; hdr[0x0d] = 0x0a; hdr[0x0e] = 0x1e
+        be32(&hdr, 0x0f, 0x030014ea)
+        le32(&hdr, 0x14, ts)
+        le32(&hdr, 0x18, seq)
+        be32(&hdr, 0x1c, UInt32(pt.count))
+        let key = md5(Array(hdr[4..<12]))
+        guard let ct = aesEcb(pt, key: key, encrypt: true) else { return nil }
+        var body = hdr + ct
+        let crc = crc32(Array(body[4...]))
+        be32(&body, 0, crc)
+        return body
+    }
+
+    static func seedDecode(_ d: [UInt8]) -> [UInt8]? {
+        guard d.count > 32 else { return nil }
+        let key = md5(Array(d[4..<12]))
+        guard let pt = aesEcb(Array(d[32...]), key: key, encrypt: false), !pt.isEmpty else { return nil }
+        let pad = Int(pt.last!)
+        guard pad >= 1, pad <= 16, pad <= pt.count else { return nil }
+        return Array(pt[0..<(pt.count - pad)])
+    }
+
+    // MARK: - 极简 protobuf
+
+    struct Pbf { let num: Int; let v: UInt64; let b: [UInt8]? }
+
+    static func pbVarint(_ v: UInt64) -> [UInt8] {
+        var out: [UInt8] = []
+        var x = v
+        while true {
+            if (x & ~0x7F) == 0 { out.append(UInt8(x)); return out }
+            out.append(UInt8((x & 0x7F) | 0x80))
+            x >>= 7
+        }
+    }
+
+    static func pbVar(_ fn: Int, _ v: UInt64) -> [UInt8] {
+        pbVarint(UInt64(fn) << 3) + pbVarint(v)
+    }
+
+    static func pbBytes(_ fn: Int, _ b: [UInt8]) -> [UInt8] {
+        pbVarint((UInt64(fn) << 3) | 2) + pbVarint(UInt64(b.count)) + b
+    }
+
+    static func pbStr(_ fn: Int, _ s: String) -> [UInt8] { pbBytes(fn, Array(s.utf8)) }
+
+    static func pbParse(_ bytes: [UInt8]) throws -> [Pbf] {
+        var out: [Pbf] = []
+        var i = 0
+        func rdVar() throws -> UInt64 {
+            var r: UInt64 = 0
+            var s: UInt64 = 0
+            while true {
+                guard i < bytes.count else { throw IOException("pb varint 截断") }
+                let x = bytes[i]; i += 1
+                r |= UInt64(x & 0x7F) << s
+                if (x & 0x80) == 0 { return r }
+                s += 7
+                if s > 63 { throw IOException("pb varint 过长") }
+            }
+        }
+        while i < bytes.count {
+            let tag = try rdVar()
+            let fn = Int(tag >> 3)
+            let wt = Int(tag & 7)
+            switch wt {
+            case 0:
+                out.append(Pbf(num: fn, v: try rdVar(), b: nil))
+            case 2:
+                let ln = Int(try rdVar())
+                guard i + ln <= bytes.count else { throw IOException("pb length 越界") }
+                out.append(Pbf(num: fn, v: 0, b: Array(bytes[i..<(i + ln)])))
+                i += ln
+            case 5:
+                guard i + 4 <= bytes.count else { throw IOException("pb fixed32 越界") }
+                out.append(Pbf(num: fn, v: 0, b: Array(bytes[i..<(i + 4)])))
+                i += 4
+            case 1:
+                guard i + 8 <= bytes.count else { throw IOException("pb fixed64 越界") }
+                out.append(Pbf(num: fn, v: 0, b: Array(bytes[i..<(i + 8)])))
+                i += 8
+            default:
+                throw IOException("pb wire \(wt)")
+            }
+        }
+        return out
+    }
+
+    // MARK: - fgid / uk
+
+    /// cms/fgid?method=query&path=... → fgid（32hex 小写）+ fsize
+    static func fgid(_ path: String) throws -> (fgid: String, fsize: Int64) {
+        let enc = path.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? path
+        BaiduApi.apiThrottle()
+        let r = try BaiduApi.http("GET", "https://pan.baidu.com/cms/fgid?method=query&path=" + enc, ua: P2SP_UA)
+        guard let j = BaiduApi.jdict(r.body) else { throw IOException("fgid 响应异常 (HTTP \(r.code))") }
+        let ec = BaiduApi.i(j, "error_code", -1)
+        if ec != 0 { throw IOException("fgid err \(ec)") }
+        let fg = BaiduApi.s(j, "fgid").lowercased()
+        let fsize = BaiduApi.l(j, "fsize", 0)
+        guard !fg.isEmpty, fsize > 0 else { throw IOException("fgid 结果不完整") }
+        return (fg, fsize)
+    }
+
+    /// 账号 uk（query_peer 的 uk/new_uk；服务端其实不校验，填自己的即可）
+    static func getUk() throws -> Int64 {
+        BaiduApi.apiThrottle()
+        let r = try BaiduApi.http("GET", "https://pan.baidu.com/api/gettemplatevariable?fields=%5B%22uk%22%5D", ua: BaiduApi.UA_WEB)
+        guard let j = BaiduApi.jdict(r.body), let res = BaiduApi.jdict(j["result"]) else { throw IOException("取 uk 失败") }
+        let uk = Int64(BaiduApi.s(res, "uk")) ?? 0
+        if uk <= 0 { throw IOException("uk 为空") }
+        return uk
+    }
+
+    // MARK: - query_peer（调度）
+
+    static func buildQueryPeer(fgidHex: String, fileSize: Int64, uk: Int64, ts: UInt32, seq: UInt32) -> [UInt8] {
+        var ch: [UInt8] = []
+        ch += pbVar(1, 2)                                  // protocol_version
+        ch += pbVar(2, 0x100008)                           // cmd_type = query_peer
+        ch += pbBytes(3, PEERID)                           // peerid 16B
+        ch += pbVar(4, UInt64(seq))                        // sequence_number
+        ch += pbVar(5, (UInt64(seq) << 32) | UInt64(ts))   // logid = (seq<<32)|ts
+        ch += pbStr(7, SDK_VERSION)
+        ch += pbVar(8, 1)                                  // user_type
+        ch += pbVar(9, UInt64(uk))                         // new_uk
+        var p: [UInt8] = []
+        p += pbBytes(1, ch)
+        p += pbBytes(2, hex(fgidHex))                      // fgid 16B 原始字节
+        p += pbVar(3, UInt64(fileSize))
+        p += pbVar(4, INTERNAL_IP)
+        p += pbVar(5, 0)                                   // resource_capability
+        p += pbVar(6, 0)                                   // query_times
+        p += pbVar(7, 2)                                   // client_version
+        p += pbVar(8, 0)                                   // cursor=0 → 全文件
+        p += pbVar(9, 1)                                   // onecloud_flag
+        p += pbVar(10, 1)                                  // onecloud_ts_flag
+        p += pbVar(11, 3)                                  // ip_type
+        p += pbBytes(12, pbBytes(1, IPV6_PUBLIC))          // ipv6_public_ip{ f1 }
+        p += pbVar(13, IPV6_PORT)
+        p += pbVar(14, 1)                                  // pop_flag
+        return p
+    }
+
+    struct PcdnPeer {
+        var peerid = ""
+        var publicIp = ""
+        var publicPort = 0
+        var tcpPort = 0
+        var resourceVersion: Int64 = 0
+        var ranges: [(Int, Int)] = []          // [start,end] 单位 2MiB（=4 块）
+        var ipType = 0
+        var ipv6: String? = nil
+        var ipv6Port = 0
+
+        var host: String { ipv6 ?? publicIp }
+
+        func port() -> Int { ipv6 != nil ? (ipv6Port != 0 ? ipv6Port : publicPort) : (publicPort != 0 ? publicPort : tcpPort) }
+
+        func covers(_ blockIdx: Int64) -> Bool {
+            let u = Int(blockIdx / 4)
+            return ranges.contains { $0.0 <= u && u < $0.1 }
+        }
+    }
+
+    static func ipv6Str(_ bytes: [UInt8]) -> String? {
+        var addr = in6_addr()
+        withUnsafeMutableBytes(of: &addr) { dst in dst.copyBytes(from: bytes) }
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let ok = withUnsafePointer(to: &addr) { inet_ntop(AF_INET6, $0, &buf, socklen_t(INET6_ADDRSTRLEN)) }
+        return ok == nil ? nil : String(cString: buf)
+    }
+
+    static func parsePeer(_ b: [UInt8]) throws -> PcdnPeer {
+        var p = PcdnPeer()
+        for f in try pbParse(b) {
+            switch f.num {
+            case 1: p.peerid = hexStr(f.b ?? [])
+            case 2:
+                let u = UInt32(truncatingIfNeeded: f.v)
+                p.publicIp = "\(u >> 24 & 0xff).\(u >> 16 & 0xff).\(u >> 8 & 0xff).\(u & 0xff)"
+            case 4: p.tcpPort = Int(f.v)
+            case 6: p.publicPort = Int(f.v)
+            case 13: p.resourceVersion = Int64(truncatingIfNeeded: f.v)
+            case 14:
+                var s = 0, e = 0
+                if let rb = f.b {
+                    for x in try pbParse(rb) {
+                        if x.num == 1 { s = Int(x.v) } else if x.num == 2 { e = Int(x.v) }
+                    }
+                }
+                p.ranges.append((s, e))
+            case 15: p.ipType = Int(f.v)
+            case 16:
+                if let sb = f.b {
+                    for x in try pbParse(sb) where x.num == 1 {
+                        if let vb = x.b, vb.count == 16 { p.ipv6 = ipv6Str(vb) }
+                    }
+                }
+            case 17: p.ipv6Port = Int(f.v)
+            default: break
+            }
+        }
+        return p
+    }
+
+    /// POST /seed?uk= → 解密 → peer 列表
+    static func queryPeers(fgidHex: String, fileSize: Int64, uk: Int64) throws -> [PcdnPeer] {
+        let ts = UInt32(Date().timeIntervalSince1970)
+        let seq: UInt32 = 50
+        guard let pkt = seedEncode(buildQueryPeer(fgidHex: fgidHex, fileSize: fileSize, uk: uk, ts: ts, seq: seq),
+                                   ts: ts, seq: seq) else { throw IOException("seed encode 失败") }
+        guard let url = URL(string: "http://\(SEED_HOST)/seed?uk=\(uk)") else { throw IOException("seed URL 非法") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.httpBody = Data(pkt)
+        req.setValue(P2SP_UA, forHTTPHeaderField: "User-Agent")
+        let (code, data, _) = httpSend(req)
+        guard code == 200 else { throw IOException("seed HTTP \(code)") }
+        guard let plain = seedDecode([UInt8](data)) else { throw IOException("seed 解密失败") }
+        var peers: [PcdnPeer] = []
+        for f in try pbParse(plain) {
+            if f.num == 2, f.b == nil, f.v != 0 { throw IOException("query_peer result=\(f.v)") }
+            if f.num == 6, let b = f.b { peers.append(try parsePeer(b)) }
+        }
+        return peers
+    }
+
+    // MARK: - tpdata 拉块
+
+    static func buildTpdataBody(fgidHex: String, offset: Int64, uk: Int64, size: Int) -> [UInt8] {
+        let ts = UInt64(Date().timeIntervalSince1970)
+        let ukS = String(uk)
+        var o: [UInt8] = []
+        o += pbStr(1, fgidHex.uppercased())
+        o += pbStr(2, ukS)
+        o += pbVar(3, UInt64(offset))
+        o += pbVar(4, UInt64(size))
+        o += pbVar(5, 1)
+        o += pbVar(6, 0)
+        o += pbStr(8, ukS)
+        o += pbVar(9, 9)
+        o += pbStr(10, TPDATA_TOKEN)
+        o += pbStr(11, P2SP_UA)
+        o += pbBytes(13, [])
+        o += pbStr(14, "personal")
+        o += pbVar(16, TP_F16)
+        o += pbVar(17, TP_F17)
+        o += pbVar(18, ts)
+        o += pbStr(19, "浙江")
+        o += pbStr(20, "cmnet")
+        o += pbStr(21, "250528")
+        o += pbVar(22, 0)
+        o += pbVar(23, 120)
+        o += pbVar(24, 0xFFFFFFFFFFFFFFFF)
+        return o
+    }
+
+    struct BlockR { let data: Data; let crcOk: Bool; let keyversion: Int64 }
+
+    static func fetchBlock(_ p: PcdnPeer, fgidHex: String, offset: Int64, total: Int64, uk: Int64) throws -> BlockR {
+        let size = Int(min(BLOCK, total - offset))
+        let body = buildTpdataBody(fgidHex: fgidHex, offset: offset, uk: uk, size: size)
+        let host = p.host
+        let urlStr = host.contains(":") ? "http://[\(host)]:\(p.port())/pop/tpdata" : "http://\(host):\(p.port())/pop/tpdata"
+        guard let url = URL(string: urlStr) else { throw IOException("pcdn peer URL 非法") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 12
+        req.httpBody = Data(body)
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
+        req.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
+        req.setValue("bytes=\(offset)-\(offset + Int64(size) - 1)", forHTTPHeaderField: "Range")
+        req.setValue("", forHTTPHeaderField: "User-Agent")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        req.setValue(host, forHTTPHeaderField: "Host")
+        let (code, data, hdrs) = httpSend(req)
+        guard code == 200 else { throw IOException("tpdata HTTP \(code)") }
+        var crcOk = data.count == size
+        if let cs = hdrs["content-crc"], let cv = UInt32(cs) { crcOk = crc32(data) == cv }
+        let kv = hdrs["keyversion"].flatMap { Int64($0) } ?? 0
+        return BlockR(data: data, crcOk: crcOk, keyversion: kv)
+    }
+
+    private static func httpSend(_ req: URLRequest) -> (Int, Data, [String: String]) {
+        let sem = DispatchSemaphore(value: 0)
+        var code = -1
+        var out = Data()
+        var hdrs: [String: String] = [:]
+        URLSession.shared.dataTask(with: req) { d, resp, _ in
+            if let h = resp as? HTTPURLResponse {
+                code = h.statusCode
+                for (k, v) in h.allHeaderFields {
+                    if let ks = k as? String, let vs = v as? String { hdrs[ks.lowercased()] = vs }
+                }
+            }
+            if let d = d { out = d }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 20)
+        return (code, out, hdrs)
+    }
+
+    // MARK: - 内容密钥（locatedownload eck=1）
+
+    static func encryptKeys(_ path: String) throws -> [[String: Any]] {
+        let j = try BaiduSign.locateExt(path)
+        var out: [[String: Any]] = []
+        if let kl = j["encrypt_key_list"] as? [[String: Any]] { out = kl }
+        if out.isEmpty, let k = j["encrypt_key"] as? [String: Any] { out = [k] }
+        if out.isEmpty { throw IOException("locatedownload 无 encrypt_key") }
+        return out
+    }
+
+    static func pickKey(_ keys: [[String: Any]], version: Int64) -> [String: Any]? {
+        if let k = keys.first(where: { (($0["version"] as? NSNumber)?.int64Value ?? -1) == version }) { return k }
+        return keys.first
+    }
+
+    /// AES-256-CTR 逐 8KB slice 解密（key_i=SHA256(keyHex+i)，ctr_i=SHA256(ivHex+i)[:16]）
+    static func decryptBlock(_ keyHex: String, _ ivHex: String, offset: Int64, data: Data) throws -> Data {
+        let bytes = [UInt8](data)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var pos = 0
+        while pos < bytes.count {
+            let g = offset + Int64(pos)
+            let i = g / 8192
+            let inSlice = Int(g % 8192)
+            let k = sha256(keyHex + String(i))
+            let ctr = Array(sha256(ivHex + String(i)).prefix(16))
+            let take = min(8192 - inSlice, bytes.count - pos)
+            guard let seg = aesCtr(key: k, ctr: ctr, data: Array(bytes[pos..<(pos + take)]), skip: inSlice) else {
+                throw IOException("pcdn 解密失败")
+            }
+            out += seg
+            pos += take
+        }
+        return Data(out)
+    }
+
+    // MARK: - 主循环：PCDN 分块下载
+
+    /// 从 offset 起顺序拉块解密写入 fh（pause/cancel 抛 PausedError/CanceledError）
+    static func stream(t: BFTask, fh: FileHandle, offset: Int64, total: Int64, fgidHex: String) throws {
+        let uk = try getUk()
+        var peers = try queryPeers(fgidHex: fgidHex, fileSize: total, uk: uk)
+        if peers.isEmpty { throw IOException("pcdn 无可用节点") }
+        let keys = try encryptKeys(t.path)
+        var pos = offset
+        var lastT = Date().timeIntervalSince1970
+        var lastBytes = pos
+        var lastPeer: PcdnPeer? = nil
+        var requery = 0
+        while pos < total {
+            if t.cancelRequested { throw CanceledError() }
+            if t.pauseRequested { throw PausedError() }
+            let blockStart = (pos / BLOCK) * BLOCK
+            let blockIdx = blockStart / BLOCK
+            var cand: [PcdnPeer] = []
+            if let lp = lastPeer, lp.covers(blockIdx) { cand.append(lp) }
+            for p in peers where p.covers(blockIdx) {
+                if !cand.contains(where: { $0.host == p.host && $0.port() == p.port() }) { cand.append(p) }
+            }
+            if cand.isEmpty { cand = peers }
+            var got: BlockR? = nil
+            var lastErr = ""
+            for p in cand.prefix(6) {
+                do {
+                    let br = try fetchBlock(p, fgidHex: fgidHex, offset: blockStart, total: total, uk: uk)
+                    if !br.crcOk { lastErr = "crc"; continue }
+                    got = br
+                    lastPeer = p
+                    break
+                } catch { lastErr = "\(error)" }
+            }
+            guard let br = got else {
+                if requery < 1 {
+                    requery += 1
+                    peers = try queryPeers(fgidHex: fgidHex, fileSize: total, uk: uk)
+                    if peers.isEmpty { throw IOException("pcdn 重调度无节点: \(lastErr)") }
+                    continue
+                }
+                throw IOException("pcdn 拉块失败: \(lastErr)")
+            }
+            guard let key = pickKey(keys, version: br.keyversion),
+                  let keyHex = key["key"] as? String, let ivHex = key["algorithm_iv"] as? String,
+                  !keyHex.isEmpty, !ivHex.isEmpty else { throw IOException("pcdn 密钥缺失") }
+            let plain = try decryptBlock(keyHex, ivHex, offset: blockStart, data: br.data)
+            let fromInBlock = Int(pos - blockStart)
+            let take = min(plain.count - fromInBlock, Int(total - pos))
+            if take <= 0 { throw IOException("pcdn 解密长度异常") }
+            try fh.write(contentsOf: plain.subdata(in: fromInBlock..<(fromInBlock + take)))
+            pos += Int64(take)
+            t.done = pos
+            let now = Date().timeIntervalSince1970
+            if now - lastT >= 0.5 {
+                let inst = Double(pos - lastBytes) / (now - lastT)
+                t.speed = t.speed <= 0 ? Int64(inst) : Int64(Double(t.speed) * 0.6 + inst * 0.4)
+                lastT = now
+                lastBytes = pos
+            }
+        }
+        t.speed = 0
+    }
+}

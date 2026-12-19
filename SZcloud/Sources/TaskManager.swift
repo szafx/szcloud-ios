@@ -77,6 +77,7 @@ final class TaskManager: ObservableObject {
     static let ROUTE_FAST = "多媒体路线"
     static let ROUTE_GENERAL = "通用路线"
     static let ROUTE_PLAIN = "普通通道"
+    static let ROUTE_PCDN = "PCDN通道"
 
     @Published var rev: Int = 0
 
@@ -363,7 +364,7 @@ final class TaskManager: ObservableObject {
             var tryDlna: Bool
             if savedRoute == TaskManager.ROUTE_FAST {
                 tryDlna = true
-            } else if savedRoute == TaskManager.ROUTE_GENERAL || savedRoute == TaskManager.ROUTE_PLAIN {
+            } else if savedRoute == TaskManager.ROUTE_GENERAL || savedRoute == TaskManager.ROUTE_PLAIN || savedRoute == TaskManager.ROUTE_PCDN {
                 tryDlna = false
             } else {
                 var partSize: Int64 = 0
@@ -407,8 +408,32 @@ final class TaskManager: ObservableObject {
                     t.route = TaskManager.ROUTE_GENERAL
                     persist()
                     let glink = try BaiduSign.resolve(t.path)
-                    if glink.contains("csl=80") { t.note = "大文件被百度限速 · 用券可提速" }
-                    try download(t, dlink: glink, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
+                    if BaiduSign.cslOf(glink) == "0" {
+                        // 小文件 csl=0 满速
+                        if glink.contains("csl=80") { t.note = "大文件被百度限速 · 用券可提速" }
+                        try download(t, dlink: glink, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
+                    } else {
+                        // 大文件被限速（csl≠0）：先试 PCDN 通道（官方同款 bcsp2p 多源 ~2-3MB/s 免券）；失败回落 player 链（csl=1001）
+                        var pcdnOk = false
+                        do {
+                            t.route = TaskManager.ROUTE_PCDN
+                            t.note = ""
+                            persist()
+                            bump()
+                            try downloadPcdn(t)
+                            pcdnOk = true
+                        } catch let e as PausedError { throw e
+                        } catch let e as CanceledError { throw e
+                        } catch {
+                            t.route = TaskManager.ROUTE_GENERAL
+                            if glink.contains("csl=80") { t.note = "大文件被百度限速 · 用券可提速" }
+                            persist()
+                            bump()
+                        }
+                        if !pcdnOk {
+                            try download(t, dlink: glink, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
+                        }
+                    }
                     done = true
                 } catch let e as PausedError { throw e
                 } catch let e as CanceledError { throw e
@@ -573,6 +598,55 @@ final class TaskManager: ObservableObject {
             t.saveName = dst.lastPathComponent
             t.note = "已自动剥离伪装头 → \(dst.lastPathComponent)"
         } catch { }
+    }
+
+    /// PCDN通道下载（.part 断点续传；任何环节失败抛错 → 上层回落通用路线 player 链）
+    private func downloadPcdn(_ t: BFTask) throws {
+        let dir = downloadDir()
+        var nm = TaskManager.safeName(t.saveName.isEmpty ? t.name : t.saveName)
+        var dst = dir.appendingPathComponent(nm)
+        var part = dir.appendingPathComponent(nm + ".part")
+        var ci = 1
+        while !FileManager.default.fileExists(atPath: part.path) && FileManager.default.fileExists(atPath: dst.path) {
+            let dot = nm.lastIndex(of: ".")
+            let base = dot != nil ? String(nm[..<dot!]) : nm
+            let suffix = dot != nil ? String(nm[dot!...]) : ""
+            nm = "\(base) (\(ci))\(suffix)"
+            ci += 1
+            dst = dir.appendingPathComponent(nm)
+            part = dir.appendingPathComponent(nm + ".part")
+        }
+        t.saveName = nm
+
+        let (fgidHex, fsize) = try PcdnClient.fgid(t.path)
+        if fsize <= 0 { throw IOException("pcdn fsize 无效") }
+        t.size = fsize
+
+        let fm = FileManager.default
+        var offset: Int64 = fm.fileExists(atPath: part.path) ? fileSize(part) : 0
+        if offset > fsize {
+            offset = 0
+            try? fm.removeItem(at: part)
+        }
+        t.done = offset
+        if offset == fsize && fsize > 0 {
+            try? fm.removeItem(at: dst)
+            try fm.moveItem(at: part, to: dst)
+            return
+        }
+        if !fm.fileExists(atPath: part.path) { fm.createFile(atPath: part.path, contents: nil) }
+        let fh = try FileHandle(forWritingTo: part)
+        defer { try? fh.close() }
+        try fh.seek(toOffset: UInt64(offset))
+
+        try PcdnClient.stream(t: t, fh: fh, offset: offset, total: fsize, fgidHex: fgidHex)
+
+        try? fh.synchronize()
+        let partLen = fileSize(part)
+        if partLen < fsize { throw IOException("文件不完整 \(partLen)/\(fsize)") }
+        t.speed = 0
+        try? fm.removeItem(at: dst)
+        try fm.moveItem(at: part, to: dst)
     }
 
     /// 单连接顺序下载 + .part 断点续传 + 冲突自动改名；chunk>0 时按块串行 Range（通用路线 4MB 上限）

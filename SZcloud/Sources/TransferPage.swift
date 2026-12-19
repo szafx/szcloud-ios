@@ -243,10 +243,11 @@ struct TransferPage: View {
         return String(format: "%.1f MB/s", Double(bps) / 1048576.0)
     }
 
-    /// 路线胶囊（有底色小标签）：多媒体=青绿 通用=紫 普通=灰（只在下载中显示，完成行不显示）
+    /// 路线胶囊（有底色小标签）：多媒体=青绿 通用=紫 PCDN=橙 普通=灰（只在下载中显示，完成行不显示）
     private func routePill(_ r: String) -> some View {
         let c: Color = r == TaskManager.ROUTE_FAST ? Color(hex: 0x00A88F)
-            : (r == TaskManager.ROUTE_GENERAL ? Color(hex: 0x7C4DFF) : Color(hex: 0x8A94A6))
+            : (r == TaskManager.ROUTE_GENERAL ? Color(hex: 0x7C4DFF)
+            : (r == TaskManager.ROUTE_PCDN ? Color(hex: 0xFF9800) : Color(hex: 0x8A94A6)))
         return Text(r)
             .font(.system(size: 10))
             .foregroundColor(.white)

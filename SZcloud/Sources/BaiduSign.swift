@@ -221,9 +221,44 @@ enum BaiduSign {
         return (best, cslOf(best))
     }
 
-    private static func cslOf(_ u: String) -> String {
+    static func cslOf(_ u: String) -> String {
         guard let r = u.range(of: "csl=") else { return "" }
         return String(u[r.upperBound...].prefix(while: { $0 != "&" }))
+    }
+
+    /// PCDN 用：locatedownload 带 eck=1 + vip 拿内容加密密钥（encrypt_key / encrypt_key_list）。
+    /// eck=1 是内容密钥的唯一开关；vip 必须带上（否则 31062 file name is invalid）。
+    static func locateExt(_ path: String) throws -> [String: Any] {
+        let cookie = BaiduApi.cookie
+        let bduss = cookieVal(cookie, "BDUSS")
+        if bduss.isEmpty { throw IOException("Cookie 缺少 BDUSS") }
+        let devId = deviceId()
+        try ensureIdentity(cookie, bduss, devId)
+        lock.lock()
+        let uid = cacheUid ?? ""
+        let secret = cacheSecret ?? ""
+        let vip = cacheVip
+        lock.unlock()
+        let stamp = String(Int64(Date().timeIntervalSince1970))
+        let rand = sha1Hex(sha1Hex(bduss) + uid + secret + stamp + devId)
+        var q = baseParams(devId, md5Hex(bduss))
+        q["method"] = "locatedownload"
+        q["ver"] = "2.0"
+        q["check_blue"] = "1"
+        q["esl"] = "1"
+        q["dtype"] = "0"
+        q["ehps"] = "1"
+        q["path"] = path
+        q["channel"] = channel()
+        q["time"] = stamp
+        q["rand"] = rand
+        q["use"] = "1"
+        q["eck"] = "1"
+        q["vip"] = vip.isEmpty ? "0" : vip
+        BaiduApi.apiThrottle()
+        let r = try BaiduApi.http("GET", "https://d.pcs.baidu.com/rest/2.0/pcs/file?" + sortedForm(q), ua: appUa())
+        guard let j = BaiduApi.jdict(r.body) else { throw IOException("locatedownload(eck) 响应异常 (HTTP \(r.code))") }
+        return j
     }
 
     private static func ensureIdentity(_ cookie: String, _ bduss: String, _ devId: String) throws {
