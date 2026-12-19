@@ -28,9 +28,6 @@ enum PcdnClient {
     static let SLOW_BPS = 128.0 * 1024.0
     /// 候选排序默认速度分（未知 peer = 中位）
     static let SCORE_DEFAULT = 400_000.0
-    /// 总速度触发降级：5s 窗口均速 <1.2MB/s 且持续 20s → 放弃 PCDN 切通用路线（csl=0 时 CDN 5-8MB/s 更快）
-    static let SLOW_FALLBACK_BPS = 1.2 * 1024 * 1024
-    static let SLOW_FALLBACK_SECS = 20.0
 
     /// 在途 URLSession task 表（pause/cancel 时全量 cancel，毫秒级打断阻塞等待）
     private static let activeLock = NSLock()
@@ -419,6 +416,24 @@ enum PcdnClient {
 
     struct BlockR { let data: Data; let crcOk: Bool; let keyversion: Int64 }
 
+    /// 区间级 CDN 补齐：官方直链（locatedownload，csl=0 或 origin=player csl=1001）Range 取 1MiB 明文块。
+    static func cdnFillBlock(t: BFTask, blockStart: Int64, size: Int) throws -> Data {
+        let glink = try BaiduSign.resolve(t.path)
+        guard !glink.isEmpty, let url = URL(string: glink) else { throw IOException("cdn 补齐: 直链非法") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 20
+        req.setValue(BaiduSign.appUa(), forHTTPHeaderField: "User-Agent")
+        if !BaiduApi.cookie.isEmpty { req.setValue(BaiduApi.cookie, forHTTPHeaderField: "Cookie") }
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        req.setValue("bytes=\(blockStart)-\(blockStart + Int64(size) - 1)", forHTTPHeaderField: "Range")
+        let (code, data, _) = httpSend(req)
+        if code == 200 && blockStart > 0 { throw IOException("cdn 补齐: Range 被忽略") }
+        guard code == 206 || code == 200 else { throw IOException("cdn 补齐 HTTP \(code) \(PcdnClient.lastHttpErr)") }
+        guard data.count == size else { throw IOException("cdn 补齐 短读 \(data.count)/\(size)") }
+        return data
+    }
+
     /// 双栈回退：默认 host（有 v6 用 v6）；v6 失败且该 peer 有 IPv4（publicIp）→ 换 v4 重试。
     /// 实测纯 IPv4 直连 peer 可用率 ~89%（ip_type=3 26/28、ip_type=1 6/8）→ 无 IPv6 环境 PCDN 也能跑。
     static func fetchBlock(_ p: PcdnPeer, fgidHex: String, offset: Int64, total: Int64, uk: Int64) throws -> BlockR {
@@ -596,7 +611,9 @@ enum PcdnClient {
 
                     var got: BlockR? = nil
                     var lastErr = ""
-                    for attempt in 0..<2 where got == nil {
+                    // 深度调度前置判定：该块没有任何 peer 的 range 覆盖（8 等分 chunk 空档）→ 跳过 PCDN 尝试，直接 CDN 补齐
+                    shared.lock.lock(); let coveredNow = shared.peers.contains { $0.covers(b) }; shared.lock.unlock()
+                    for attempt in 0..<(coveredNow ? 2 : 0) where got == nil {
                         if attempt == 1 {
                             // 候选全灭 → 重调度一次（全局共享）+ 清坏点表再试
                             shared.lock.lock()
@@ -651,21 +668,27 @@ enum PcdnClient {
                             }
                         }
                     }
-                    guard let br = got else {
-                        shared.setFailure(IOException("pcdn 拉块失败: \(lastErr)"))
-                        return
-                    }
-                    guard let key = pickKey(keys, version: br.keyversion),
-                          let keyHex = key["key"] as? String, let ivHex = key["algorithm_iv"] as? String,
-                          !keyHex.isEmpty, !ivHex.isEmpty else {
-                        shared.setFailure(IOException("pcdn 密钥缺失"))
-                        return
-                    }
                     let plain: Data
-                    do { plain = try decryptBlock(keyHex, ivHex, offset: blockStart, data: br.data) }
-                    catch { shared.setFailure(error); return }
+                    if let br = got {
+                        guard let key = pickKey(keys, version: br.keyversion),
+                              let keyHex = key["key"] as? String, let ivHex = key["algorithm_iv"] as? String,
+                              !keyHex.isEmpty, !ivHex.isEmpty else {
+                            shared.setFailure(IOException("pcdn 密钥缺失"))
+                            return
+                        }
+                        do { plain = try decryptBlock(keyHex, ivHex, offset: blockStart, data: br.data) }
+                        catch { shared.setFailure(error); return }
+                    } else {
+                        // ★ 区间级混合：这一块 PCDN 拿不到（无 peer 覆盖空档 / 候选全灭）→ 只这一块用官方直链 CDN 补齐，
+                        //   后续块继续走 PCDN（不再整体降级到通用路线）
+                        do { plain = try cdnFillBlock(t: t, blockStart: blockStart, size: Int(min(BLOCK, total - blockStart))) }
+                        catch {
+                            shared.setFailure(IOException("pcdn 拉块失败: \(lastErr)；cdn 补齐: \(error)"))
+                            return
+                        }
+                    }
                     let lo = max(offset, blockStart)
-                    let hi = min(total, blockStart + Int64(br.data.count))
+                    let hi = min(total, blockStart + Int64(plain.count))
                     let from = Int(lo - blockStart)
                     let len = Int(hi - lo)
                     if len <= 0 { continue }
@@ -689,11 +712,9 @@ enum PcdnClient {
         }
 
         // 主线程：进度/速度 EMA（500ms 节拍）+ pause/cancel 打断在途请求
+        // （不再做「整体慢→切通用路线」：PCDN 时大时小、后段常飞快；拉不到的单块由 CDN 补齐）
         var lastT = Date().timeIntervalSince1970
         var lastBytes = offset
-        var winT = lastT
-        var winBytes = offset
-        var slowSince: Double = 0
         while group.wait(timeout: .now() + 0.1) == .timedOut {
             if t.cancelRequested { shared.setFailure(TaskManager.CanceledError()) }
             if t.pauseRequested { shared.setFailure(TaskManager.PausedError()) }
@@ -706,22 +727,6 @@ enum PcdnClient {
                 t.speed = t.speed <= 0 ? Int64(inst) : Int64(Double(t.speed) * 0.6 + inst * 0.4)
                 lastT = now
                 lastBytes = cur
-            }
-            if now - winT >= 5.0 {
-                // 5s 窗口均速 <1.2MB/s 且持续 ≥20s → 切通用路线（csl=0 时 CDN 5-8MB/s 更快）
-                shared.lock.lock(); let cur = offset + shared.written; shared.lock.unlock()
-                let wbps = Double(cur - winBytes) / (now - winT)
-                if wbps < SLOW_FALLBACK_BPS {
-                    if slowSince == 0 { slowSince = winT }
-                    else if now - slowSince >= SLOW_FALLBACK_SECS && shared.getFailure() == nil {
-                        shared.setFailure(IOException("pcdn 太慢(<1.2MB/s 连 20s) → 切通用路线"))
-                        cancelAll()
-                    }
-                } else {
-                    slowSince = 0
-                }
-                winT = now
-                winBytes = cur
             }
         }
         shared.lock.lock(); let finalDone = offset + shared.written; let contig = shared.contigNext; shared.lock.unlock()
