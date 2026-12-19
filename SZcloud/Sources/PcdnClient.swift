@@ -438,13 +438,24 @@ enum PcdnClient {
     /// 最近一次 httpSend 的底层错误（诊断：NSURLError 描述，空=无）
     static var lastHttpErr = ""
 
+    /// PCDN 专用 URLSession：URLSession.shared 每 host 默认只允许 6 条连接，
+    /// 8 个 worker 打同一 peer 会排队/等 sem 超时（实测掉速到 KB/s 级）→ 单独开大连接上限的 session
+    private static let pcdnSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpMaximumConnectionsPerHost = 16
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 120
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
     private static func httpSend(_ req: URLRequest) -> (Int, Data, [String: String]) {
         let sem = DispatchSemaphore(value: 0)
         var code = -1
         var out = Data()
         var hdrs: [String: String] = [:]
         lastHttpErr = ""
-        let task = URLSession.shared.dataTask(with: req) { d, resp, e in
+        let task = pcdnSession.dataTask(with: req) { d, resp, e in
             if let h = resp as? HTTPURLResponse {
                 code = h.statusCode
                 for (k, v) in h.allHeaderFields {
@@ -458,7 +469,10 @@ enum PcdnClient {
         }
         activeLock.lock(); activeTasks.append(task); activeLock.unlock()
         task.resume()
-        if sem.wait(timeout: .now() + 20) == .timedOut { PcdnClient.lastHttpErr = "sem timeout 20s" }
+        if sem.wait(timeout: .now() + 12) == .timedOut {
+            task.cancel()   // 主动看门狗：12s 拉不完 1MiB（<87KiB/s）→ 掐断换节点
+            PcdnClient.lastHttpErr = "sem timeout 12s"
+        }
         activeLock.lock(); activeTasks.removeAll { $0 === task }; activeLock.unlock()
         return (code, out, hdrs)
     }
