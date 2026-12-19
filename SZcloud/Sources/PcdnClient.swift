@@ -24,6 +24,14 @@ enum PcdnClient {
     /// 并行 worker 数（安卓 1.2.6 同款：手机实测 8 连接 6.7~16MB/s vs 4 连接 3.5~4.1）
     static let PARALLEL = 8
 
+    /// 慢节点阈值：1MiB 块 <256KiB/s → 冷却 60s 换节点（原 128KiB/s 太低换不掉 200-500KB/s 慢节点）
+    static let SLOW_BPS = 256.0 * 1024.0
+    /// 候选排序默认速度分（未知 peer = 中位）
+    static let SCORE_DEFAULT = 400_000.0
+    /// 速度触发降级：连续 25s 瞬时 <350KiB/s → 放弃 PCDN 切通用路线（csl=0 时 CDN 更快）
+    static let SLOW_FALLBACK_BPS = 350.0 * 1024.0
+    static let SLOW_FALLBACK_SECS = 25.0
+
     /// 在途 URLSession task 表（pause/cancel 时全量 cancel，毫秒级打断阻塞等待）
     private static let activeLock = NSLock()
     private static var activeTasks: [URLSessionDataTask] = []
@@ -519,16 +527,22 @@ enum PcdnClient {
 
     static func pkey(_ p: PcdnPeer) -> String { "\(p.host):\(p.port())" }
 
-    /// 候选 peer：lastPeer 优先，其次覆盖本块的（去重、跳过冷却中节点）；一个都没有则全量兜底
-    static func candidates(_ peers: [PcdnPeer], _ coolUntil: [String: Double], _ blockIdx: Int64, _ lastPeer: PcdnPeer?) -> [PcdnPeer] {
+    /// 候选 peer：lastPeer 优先，其余覆盖本块的按「历史速度分」从高到低（未知=SCORE_DEFAULT）；冷却中跳过；空则全量兜底
+    static func candidates(_ peers: [PcdnPeer], _ coolUntil: [String: Double], _ score: [String: Double],
+                           _ blockIdx: Int64, _ lastPeer: PcdnPeer?) -> [PcdnPeer] {
         let now = Date().timeIntervalSince1970
         func cooling(_ k: String) -> Bool { (coolUntil[k] ?? 0) > now }
         var cand: [PcdnPeer] = []
         if let lp = lastPeer, lp.covers(blockIdx), !cooling(pkey(lp)) { cand.append(lp) }
+        var rest: [PcdnPeer] = []
         for p in peers where p.covers(blockIdx) {
             if cooling(pkey(p)) { continue }
-            if !cand.contains(where: { pkey($0) == pkey(p) }) { cand.append(p) }
+            if cand.contains(where: { pkey($0) == pkey(p) }) { continue }
+            if rest.contains(where: { pkey($0) == pkey(p) }) { continue }
+            rest.append(p)
         }
+        rest.sort { (score[pkey($0)] ?? SCORE_DEFAULT) > (score[pkey($1)] ?? SCORE_DEFAULT) }
+        cand.append(contentsOf: rest)
         if cand.isEmpty {
             for p in peers where !cand.contains(where: { pkey($0) == pkey(p) }) { cand.append(p) }
         }
@@ -548,6 +562,8 @@ enum PcdnClient {
         let lastBlock = (total - 1) / BLOCK
         let nw = min(PARALLEL, Int(lastBlock - firstBlock + 1))
         let shared = PcdnSharedState(next: firstBlock, peers: firstPeers)
+        shared.doneBits = [Bool](repeating: false, count: Int(lastBlock - firstBlock + 1))
+        shared.contigNext = firstBlock
 
         let group = DispatchGroup()
         for _ in 0..<nw {
@@ -586,8 +602,9 @@ enum PcdnClient {
                         shared.lock.lock()
                         let peersSnap = shared.peers
                         let coolSnap = shared.coolUntil
+                        let scoreSnap = shared.score
                         shared.lock.unlock()
-                        let cand = candidates(peersSnap, coolSnap, b, lastPeer)
+                        let cand = candidates(peersSnap, coolSnap, scoreSnap, b, lastPeer)
                         var tried = 0
                         for p in cand {
                             if shared.getFailure() != nil { return }
@@ -596,14 +613,19 @@ enum PcdnClient {
                             do {
                                 let tb = Date().timeIntervalSince1970
                                 let br = try fetchBlock(p, fgidHex: fgidHex, offset: blockStart, total: total, uk: uk)
+                                let fel = max(0.001, Date().timeIntervalSince1970 - tb)
+                                let bps = Double(br.data.count) / fel
                                 if !br.crcOk {
                                     lastErr = "crc"
                                     shared.lock.lock(); shared.coolUntil[pkey(p)] = Date().timeIntervalSince1970 + 60; shared.lock.unlock()
                                     continue
                                 }
-                                // 慢节点看门狗（YunX 同款阈值）：耗时 >6s 且均速 <128KiB/s → 冷却 60s（本块仍用）
-                                let el = Date().timeIntervalSince1970 - tb
-                                if el > 6.0 && Double(br.data.count) / el < 128.0 * 1024.0 {
+                                // 速度分 EWMA + 慢节点（<256KiB/s）冷却 60s（本块仍用）
+                                shared.lock.lock()
+                                let oldSc = shared.score[pkey(p)]
+                                shared.score[pkey(p)] = oldSc == nil ? bps : (oldSc! * 0.6 + bps * 0.4)
+                                shared.lock.unlock()
+                                if bps < SLOW_BPS {
                                     shared.lock.lock(); shared.coolUntil[pkey(p)] = Date().timeIntervalSince1970 + 60; shared.lock.unlock()
                                 }
                                 got = br
@@ -640,6 +662,10 @@ enum PcdnClient {
                         try fh.seek(toOffset: UInt64(lo))
                         try fh.write(contentsOf: plain.subdata(in: from..<(from + len)))
                         shared.written += Int64(len)
+                        shared.doneBits[Int(b - firstBlock)] = true
+                        while shared.contigNext <= lastBlock && shared.doneBits[Int(shared.contigNext - firstBlock)] {
+                            shared.contigNext += 1
+                        }
                         shared.lock.unlock()
                     } catch {
                         shared.lock.unlock()
@@ -653,6 +679,7 @@ enum PcdnClient {
         // 主线程：进度/速度 EMA（500ms 节拍）+ pause/cancel 打断在途请求
         var lastT = Date().timeIntervalSince1970
         var lastBytes = offset
+        var slowSince: Double = 0
         while group.wait(timeout: .now() + 0.1) == .timedOut {
             if t.cancelRequested { shared.setFailure(TaskManager.CanceledError()) }
             if t.pauseRequested { shared.setFailure(TaskManager.PausedError()) }
@@ -663,14 +690,30 @@ enum PcdnClient {
                 t.done = cur
                 let inst = Double(cur - lastBytes) / (now - lastT)
                 t.speed = t.speed <= 0 ? Int64(inst) : Int64(Double(t.speed) * 0.6 + inst * 0.4)
+                // 速度触发降级：连续 ≥25s 瞬时 <350KiB/s → 放弃 PCDN 切通用路线（csl=0 时 CDN 更快）
+                if inst < SLOW_FALLBACK_BPS {
+                    if slowSince == 0 { slowSince = now }
+                    else if now - slowSince >= SLOW_FALLBACK_SECS && shared.getFailure() == nil {
+                        shared.setFailure(IOException("pcdn 太慢(<350KB/s 连 25s) → 切通用路线"))
+                        cancelAll()
+                    }
+                } else {
+                    slowSince = 0
+                }
                 lastT = now
                 lastBytes = cur
             }
         }
-        shared.lock.lock(); let finalDone = offset + shared.written; shared.lock.unlock()
+        shared.lock.lock(); let finalDone = offset + shared.written; let contig = shared.contigNext; shared.lock.unlock()
         t.done = finalDone   // 收尾对账（最后一个 500ms 节拍可能没覆盖到 100%）
         t.speed = 0
-        if let e = shared.getFailure() { throw e }
+        if let e = shared.getFailure() {
+            // 失败/暂停/降级：.part 截回「连续完整」前缀（并行写块跳号留洞 → 续传/降级后文件损坏）
+            let contigEnd = max(offset, min(total, contig * BLOCK))
+            try? fh.truncate(atOffset: UInt64(contigEnd))
+            t.done = contigEnd
+            throw e
+        }
     }
 }
 
@@ -682,6 +725,9 @@ private final class PcdnSharedState {
     var failure: Error? = nil
     var peers: [PcdnClient.PcdnPeer]
     var coolUntil: [String: Double] = [:]   // 节点 → 冷却截止（epoch 秒；慢/失败 60s）
+    var score: [String: Double] = [:]       // 节点 → EWMA 速度分（bytes/s）
+    var doneBits: [Bool] = []               // 已完成块位图（连续前缀对账）
+    var contigNext: Int64 = 0
     var requeried = false
 
     init(next: Int64, peers: [PcdnClient.PcdnPeer]) {
