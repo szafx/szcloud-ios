@@ -37,6 +37,11 @@ final class HTTPStreamer: NSObject, URLSessionDataDelegate {
         session = nil
     }
 
+    /// 暂停/取消用：立刻掐掉在途请求（didCompleteWithError 立即回调 → run 尽快返回）
+    func abort() {
+        task?.cancel()
+    }
+
     var responseContentRange: String? { contentRange }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
@@ -88,6 +93,18 @@ final class TaskManager: ObservableObject {
     static let SOFT_BREAK_SECS: TimeInterval = 300
     static let SOFT_BREAK_PAUSE: TimeInterval = 60
     private var notifAsked = false
+    // 在途 HTTPStreamer：暂停/取消时从 UI 线程直接 abort → 不等当前 4MB 块流完，暂停毫秒级生效
+    private let streamerLock = NSLock()
+    private var activeStreamer: HTTPStreamer? = nil
+
+    private func setActiveStreamer(_ s: HTTPStreamer?) {
+        streamerLock.lock(); activeStreamer = s; streamerLock.unlock()
+    }
+
+    private func abortActiveStreamer() {
+        streamerLock.lock(); let s = activeStreamer; streamerLock.unlock()
+        s?.abort()
+    }
 
     private init() {
         BaiduApi.cookie = Prefs.cookie
@@ -154,6 +171,7 @@ final class TaskManager: ObservableObject {
             persist()
         } else if BFTask.DOWNLOADING == t.status || BFTask.PREPARING == t.status {
             t.pauseRequested = true
+            abortActiveStreamer()   // 立刻掐断在途请求（否则要等当前 4MB 块流完才暂停）
         }
     }
 
@@ -218,6 +236,8 @@ final class TaskManager: ObservableObject {
             t.status = BFTask.CANCELED
             persist()
             bump()
+        } else {
+            abortActiveStreamer()
         }
     }
 
@@ -652,7 +672,10 @@ final class TaskManager: ObservableObject {
         var resetDone = false
 
         let streamer = HTTPStreamer()
+        setActiveStreamer(streamer)
+        defer { setActiveStreamer(nil) }
         let code: Int
+        do {
         code = try streamer.run(req) { data in
             if errHolder != nil { return }
             if t.cancelRequested { errHolder = CanceledError(); return }
@@ -672,7 +695,8 @@ final class TaskManager: ObservableObject {
             t.done = pos
             let now = Date().timeIntervalSince1970
             if now - lastT >= 0.5 {
-                t.speed = Int64(Double(pos - lastBytes) / (now - lastT))   // now/lastT 是秒，别再 ×1000
+                let inst = Double(pos - lastBytes) / (now - lastT)
+                t.speed = t.speed <= 0 ? Int64(inst) : Int64(Double(t.speed) * 0.6 + inst * 0.4)   // EMA 平滑，数字不乱跳
                 lastT = now
                 lastBytes = pos
             }
@@ -681,6 +705,12 @@ final class TaskManager: ObservableObject {
                 let elapsed = now - paceStart
                 if should > elapsed { Thread.sleep(forTimeInterval: (should - elapsed) / 1000.0) }
             }
+        }
+        } catch {
+            // 被 abort() 掐断的请求：按暂停/取消归类，别当网络错误去重试
+            if t.pauseRequested { throw PausedError() }
+            if t.cancelRequested { throw CanceledError() }
+            throw error
         }
         if let e = errHolder { throw e }
         if code != 200 && code != 206 {
@@ -700,7 +730,8 @@ final class TaskManager: ObservableObject {
         var paceStart = lastT
         var paceBytes = pos
         let streamer = HTTPStreamer()          // 整轮分块共用一个 session（keep-alive 复用连接）
-        defer { streamer.finish() }
+        setActiveStreamer(streamer)
+        defer { setActiveStreamer(nil); streamer.finish() }
         while pos < total {
             if t.cancelRequested { throw CanceledError() }
             if t.pauseRequested { throw PausedError() }
@@ -731,7 +762,9 @@ final class TaskManager: ObservableObject {
             var want = end - pos + 1
             var got: Int64 = 0
             var errHolder: Error? = nil
-            let code = try streamer.run(req) { data in
+            let code: Int
+            do {
+            code = try streamer.run(req) { data in
                 if errHolder != nil { return }
                 if t.cancelRequested { errHolder = CanceledError(); return }
                 if t.pauseRequested { errHolder = PausedError(); return }
@@ -743,7 +776,8 @@ final class TaskManager: ObservableObject {
                 t.done = pos
                 let now = Date().timeIntervalSince1970
                 if now - lastT >= 0.5 {
-                    t.speed = Int64(Double(pos - lastBytes) / (now - lastT))   // 秒单位，别 ×1000
+                    let inst = Double(pos - lastBytes) / (now - lastT)
+                    t.speed = t.speed <= 0 ? Int64(inst) : Int64(Double(t.speed) * 0.6 + inst * 0.4)   // EMA 平滑，数字不乱跳
                     lastT = now
                     lastBytes = pos
                 }
@@ -752,6 +786,12 @@ final class TaskManager: ObservableObject {
                     let elapsed = now - paceStart
                     if should > elapsed { Thread.sleep(forTimeInterval: (should - elapsed) / 1000.0) }
                 }
+            }
+            } catch {
+                // 被 abort() 掐断的请求：按暂停/取消归类，别当网络错误去重试
+                if t.pauseRequested { throw PausedError() }
+                if t.cancelRequested { throw CanceledError() }
+                throw error
             }
             if let e = errHolder { throw e }
             if code != 206 && code != 200 {

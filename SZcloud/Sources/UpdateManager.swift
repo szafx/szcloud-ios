@@ -161,8 +161,11 @@ final class Ticker: ObservableObject {
     private var timer: Timer?
 
     private init() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        // 放进 common 模式：手指滚动/触摸（tracking mode）时定时器也照常触发，数字不会滚着滚着定住
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.n &+= 1
         }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 }
