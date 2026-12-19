@@ -9,7 +9,7 @@ import CommonCrypto
 /// 实测 ~2-3MB/s（免券）。服务端不校验 token/uk（常量即可），与账号/本机共享带宽无关。
 /// 全部字段/算法来自 2026-12-19 PoC（_会话\2026-12-19_pcdn_poc\pcdn_client.py，字节级验证过）。
 enum PcdnClient {
-    static let BLOCK: Int64 = 524288
+    static let BLOCK: Int64 = 1048576   // 1MiB 请求块（YunX 同款：抓包与内核均用 1MiB）
     static let SEED_HOST = "nj.t.bcsp2p.baidu.com"
     static let P2SP_UA = "netdisk;P2SP;3.0.20.234;netdisk;8.11.7.101;PC;PC-Windows;10.0.26200;WindowsBaiduYunGuanJia"
     static let TPDATA_TOKEN = "BDIMXV2-O_FBE4CB0D8A794195B7ACC81F48A4961D-C_0-D_E823_8FA6_BF53_0001_001B_444A_456D_1180.-M_BCFCE7067486-V_C24244B9"
@@ -310,7 +310,7 @@ enum PcdnClient {
         func port() -> Int { ipv6 != nil ? (ipv6Port != 0 ? ipv6Port : publicPort) : (publicPort != 0 ? publicPort : tcpPort) }
 
         func covers(_ blockIdx: Int64) -> Bool {
-            let u = Int(blockIdx / 4)
+            let u = Int(blockIdx * BLOCK / (2 * 1024 * 1024))   // range_list 单位 2MiB
             return ranges.contains { $0.0 <= u && u < $0.1 }
         }
     }
@@ -499,12 +499,14 @@ enum PcdnClient {
 
     static func pkey(_ p: PcdnPeer) -> String { "\(p.host):\(p.port())" }
 
-    /// 候选 peer：lastPeer 优先，其次覆盖本块的（去重、跳过 bad）；一个都没有则全量兜底
-    static func candidates(_ peers: [PcdnPeer], _ bad: Set<String>, _ blockIdx: Int64, _ lastPeer: PcdnPeer?) -> [PcdnPeer] {
+    /// 候选 peer：lastPeer 优先，其次覆盖本块的（去重、跳过冷却中节点）；一个都没有则全量兜底
+    static func candidates(_ peers: [PcdnPeer], _ coolUntil: [String: Double], _ blockIdx: Int64, _ lastPeer: PcdnPeer?) -> [PcdnPeer] {
+        let now = Date().timeIntervalSince1970
+        func cooling(_ k: String) -> Bool { (coolUntil[k] ?? 0) > now }
         var cand: [PcdnPeer] = []
-        if let lp = lastPeer, lp.covers(blockIdx), !bad.contains(pkey(lp)) { cand.append(lp) }
+        if let lp = lastPeer, lp.covers(blockIdx), !cooling(pkey(lp)) { cand.append(lp) }
         for p in peers where p.covers(blockIdx) {
-            if bad.contains(pkey(p)) { continue }
+            if cooling(pkey(p)) { continue }
             if !cand.contains(where: { pkey($0) == pkey(p) }) { cand.append(p) }
         }
         if cand.isEmpty {
@@ -552,7 +554,7 @@ enum PcdnClient {
                             shared.lock.lock()
                             let doRequery = !shared.requeried
                             shared.requeried = true
-                            shared.bad.removeAll()
+                            shared.coolUntil.removeAll()
                             shared.lock.unlock()
                             if doRequery {
                                 do {
@@ -563,20 +565,26 @@ enum PcdnClient {
                         }
                         shared.lock.lock()
                         let peersSnap = shared.peers
-                        let badSnap = shared.bad
+                        let coolSnap = shared.coolUntil
                         shared.lock.unlock()
-                        let cand = candidates(peersSnap, badSnap, b, lastPeer)
+                        let cand = candidates(peersSnap, coolSnap, b, lastPeer)
                         var tried = 0
                         for p in cand {
                             if shared.getFailure() != nil { return }
                             if tried >= 6 { break }
                             tried += 1
                             do {
+                                let tb = Date().timeIntervalSince1970
                                 let br = try fetchBlock(p, fgidHex: fgidHex, offset: blockStart, total: total, uk: uk)
                                 if !br.crcOk {
                                     lastErr = "crc"
-                                    shared.lock.lock(); shared.bad.insert(pkey(p)); shared.lock.unlock()
+                                    shared.lock.lock(); shared.coolUntil[pkey(p)] = Date().timeIntervalSince1970 + 60; shared.lock.unlock()
                                     continue
+                                }
+                                // 慢节点看门狗（YunX 同款阈值）：耗时 >6s 且均速 <128KiB/s → 冷却 60s（本块仍用）
+                                let el = Date().timeIntervalSince1970 - tb
+                                if el > 6.0 && Double(br.data.count) / el < 128.0 * 1024.0 {
+                                    shared.lock.lock(); shared.coolUntil[pkey(p)] = Date().timeIntervalSince1970 + 60; shared.lock.unlock()
                                 }
                                 got = br
                                 lastPeer = p
@@ -585,7 +593,7 @@ enum PcdnClient {
                                 if t.cancelRequested { shared.setFailure(TaskManager.CanceledError()); return }
                                 if t.pauseRequested { shared.setFailure(TaskManager.PausedError()); return }
                                 lastErr = "\(error)"
-                                shared.lock.lock(); shared.bad.insert(pkey(p)); shared.lock.unlock()
+                                shared.lock.lock(); shared.coolUntil[pkey(p)] = Date().timeIntervalSince1970 + 60; shared.lock.unlock()
                             }
                         }
                     }
@@ -653,7 +661,7 @@ private final class PcdnSharedState {
     var written: Int64 = 0
     var failure: Error? = nil
     var peers: [PcdnClient.PcdnPeer]
-    var bad = Set<String>()
+    var coolUntil: [String: Double] = [:]   // 节点 → 冷却截止（epoch 秒；慢/失败 60s）
     var requeried = false
 
     init(next: Int64, peers: [PcdnClient.PcdnPeer]) {

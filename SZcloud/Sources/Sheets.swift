@@ -231,7 +231,7 @@ struct PlayChooseSheet: View {
                     Text("⬇  下载到本地")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundColor(C.textMain)
-                    Text("加入下载队列（多媒体路线快下）")
+                    Text("加入下载队列（自动选最快通道）")
                         .font(.system(size: 12))
                         .foregroundColor(C.textSub)
                 }

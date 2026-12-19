@@ -353,37 +353,10 @@ final class TaskManager: ObservableObject {
             }
             t.status = BFTask.PREPARING
             t.note = ""
-            let savedRoute = t.route          // 上次已确定的路线标签（空 = 首次）
             persist()
             bump()
 
             let video = BaiduApi.isVideoName(t.name)
-            var resolved: Resolved? = nil
-            // 路线决策：有标签 → 按标签路线走（续传/重试不再重新探测）；
-            // 首次（无标签）才探：视频必试 dlna；非视频在本会话未被拒过时探一次
-            // （有 .part 续传的跳过 dlna：非媒体必被拒，探测还可能在 200 时把 .part 清空重下）
-            var tryDlna: Bool
-            if savedRoute == TaskManager.ROUTE_FAST {
-                tryDlna = true
-            } else if savedRoute == TaskManager.ROUTE_GENERAL || savedRoute == TaskManager.ROUTE_PLAIN || savedRoute == TaskManager.ROUTE_PCDN {
-                tryDlna = false
-            } else {
-                var partSize: Int64 = 0
-                let pn = t.saveName.isEmpty ? t.name : t.saveName
-                if let a = try? FileManager.default.attributesOfItem(atPath: downloadDir().appendingPathComponent(pn + ".part").path)[.size] as? NSNumber {
-                    partSize = a.int64Value
-                }
-                tryDlna = video || (!dlnaNonMediaBlocked && partSize == 0)
-            }
-            if tryDlna {
-                do {
-                    resolved = try resolveFastDlink(t)
-                } catch let pe as PausedError { throw pe
-                } catch let ce as CanceledError { throw ce
-                } catch {
-                    resolved = nil
-                }
-            }
             if t.pauseRequested { throw PausedError() }
             if t.cancelRequested { throw CanceledError() }
             t.status = BFTask.DOWNLOADING
@@ -391,65 +364,80 @@ final class TaskManager: ObservableObject {
             bump()
 
             var done = false
-            if let rr = resolved {
-                t.route = TaskManager.ROUTE_FAST
+
+            // ① 主通道 PCDN（bcsp2p 多源直拉，8 连接并行 1MiB 块，免券、无账号风控、全文件类型）
+            t.route = TaskManager.ROUTE_PCDN
+            t.note = ""
+            persist()
+            bump()
+            do {
+                try downloadPcdn(t)
+                done = true
+            } catch let e as PausedError { throw e
+            } catch let e as CanceledError { throw e
+            } catch {
+                // PCDN 失败（无节点/拉块全灭）→ 静默降级通用路线
+            }
+
+            if !done {
+                // ② 通用路线：locatedownload 动态签名链（csl=0 = 小文件/券窗口满速）
+                t.route = TaskManager.ROUTE_GENERAL
+                t.note = ""
                 persist()
-                r = rr
+                bump()
+                var glink: String? = nil
                 do {
-                    try download(t, dlink: rr.dlink, chunk: 0, ua: BaiduApi.UA_DL)
-                    done = true
+                    glink = try BaiduSign.resolve(t.path)
                 } catch let e as PausedError { throw e
                 } catch let e as CanceledError { throw e
-                } catch {
-                    if is31329(error) && !video { dlnaNonMediaBlocked = true }
-                }
-            }
-            if !done {
-                do {
-                    t.route = TaskManager.ROUTE_GENERAL
-                    persist()
-                    let glink = try BaiduSign.resolve(t.path)
-                    if BaiduSign.cslOf(glink) == "0" {
-                        // 小文件 csl=0 满速
-                        if glink.contains("csl=80") { t.note = "大文件被百度限速 · 用券可提速" }
-                        try download(t, dlink: glink, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
-                    } else {
-                        // 大文件被限速（csl≠0）：先试 PCDN 通道（官方同款 bcsp2p 多源 ~2-3MB/s 免券）；失败回落 player 链（csl=1001）
-                        var pcdnOk = false
+                } catch { glink = nil }
+
+                if let g = glink, BaiduSign.cslOf(g) == "0" {
+                    do {
+                        try download(t, dlink: g, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
+                        done = true
+                    } catch let e as PausedError { throw e
+                    } catch let e as CanceledError { throw e
+                    } catch { }
+                } else if let g = glink {
+                    // csl≠0（大文件限速）：视频先试 dlna（多媒体路线 csl=0 5-11MB/s），其余走 origin=player 链（csl=1001 ~1MB/s）
+                    if video {
                         do {
-                            t.route = TaskManager.ROUTE_PCDN
-                            t.note = ""
-                            persist()
-                            bump()
-                            try downloadPcdn(t)
-                            pcdnOk = true
+                            let rr = try resolveFastDlink(t)
+                            if !rr.dlink.isEmpty {
+                                t.route = TaskManager.ROUTE_FAST
+                                persist()
+                                r = rr
+                                try download(t, dlink: rr.dlink, chunk: 0, ua: BaiduApi.UA_DL)
+                                done = true
+                            }
                         } catch let e as PausedError { throw e
                         } catch let e as CanceledError { throw e
-                        } catch {
-                            t.route = TaskManager.ROUTE_GENERAL
-                            if glink.contains("csl=80") { t.note = "大文件被百度限速 · 用券可提速" }
-                            persist()
-                            bump()
-                        }
-                        if !pcdnOk {
-                            try download(t, dlink: glink, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
-                        }
+                        } catch { }
                     }
-                    done = true
-                } catch let e as PausedError { throw e
-                } catch let e as CanceledError { throw e
-                } catch {
-                    if t.fsId > 0 {
-                        t.route = TaskManager.ROUTE_PLAIN
-                        t.note = "通用路线失败 → 普通通道（慢）"
+                    if !done {
+                        t.route = TaskManager.ROUTE_GENERAL
+                        if g.contains("csl=80") { t.note = "大文件被百度限速 · 用券可提速" }
                         persist()
-                        let links = try BaiduApi.fileMetasDlink(t.fsId)
-                        try download(t, dlink: links, chunk: 0, ua: BaiduApi.UA_DL)
-                        done = true
-                    } else {
-                        throw error
+                        bump()
+                        do {
+                            try download(t, dlink: g, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
+                            done = true
+                        } catch let e as PausedError { throw e
+                        } catch let e as CanceledError { throw e
+                        } catch { }
                     }
                 }
+                // ③ 最后兜底：普通通道（filemetas，csl=80 慢速）
+                if !done && t.fsId > 0 {
+                    t.route = TaskManager.ROUTE_PLAIN
+                    t.note = "快通道失败 → 普通通道（慢）"
+                    persist()
+                    let links = try BaiduApi.fileMetasDlink(t.fsId)
+                    try download(t, dlink: links, chunk: 0, ua: BaiduApi.UA_DL)
+                    done = true
+                }
+                if !done { throw IOException("所有通道均失败") }
             }
             polyStrip(t)
             let f = downloadDir().appendingPathComponent(t.saveName.isEmpty ? t.name : t.saveName)
