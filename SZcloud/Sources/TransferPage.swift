@@ -382,6 +382,8 @@ struct TransferPage: View {
     private func toggleTaskSel(_ id: String) {
         if let i = M.taskSelected.firstIndex(of: id) { M.taskSelected.remove(at: i) }
         else { M.taskSelected.append(id) }
+        // 取消勾选到空 → 退出多选（底部操作栏消失；同网盘）
+        if M.taskSelected.isEmpty { exitTaskSel() }
     }
 
     private func exitTaskSel() {
