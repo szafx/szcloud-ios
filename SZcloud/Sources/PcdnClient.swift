@@ -72,31 +72,35 @@ enum PcdnClient {
 
     /// AES-128-ECB（seed 帧；16 字节对齐，调用方自己 pad/unpad）
     static func aesEcb(_ data: [UInt8], key: [UInt8], encrypt: Bool) -> [UInt8]? {
-        guard data.count % 16 == 0, !data.isEmpty else { return nil }
-        var out = [UInt8](repeating: 0, count: data.count)
+        let n = data.count
+        let kn = key.count
+        guard n % 16 == 0, n > 0 else { return nil }
+        var out = [UInt8](repeating: 0, count: n)
         var moved = 0
         let st: CCCryptorStatus = key.withUnsafeBytes { kp in
             data.withUnsafeBytes { ip in
                 out.withUnsafeMutableBytes { op in
                     CCCrypt(CCOperation(encrypt ? kCCEncrypt : kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
                             CCOptions(kCCOptionECBMode),
-                            kp.baseAddress, key.count, nil,
-                            ip.baseAddress, data.count,
-                            op.baseAddress, out.count, &moved)
+                            kp.baseAddress, kn, nil,
+                            ip.baseAddress, n,
+                            op.baseAddress, n, &moved)
                 }
             }
         }
-        guard st == CCCryptorStatus(kCCSuccess), moved == data.count else { return nil }
+        guard st == CCCryptorStatus(kCCSuccess), moved == n else { return nil }
         return out
     }
 
     /// AES-256-CTR：16B counter 大端自增；skip = 先丢弃的 keystream 字节数（清 slice 内偏移）
     static func aesCtr(key: [UInt8], ctr: [UInt8], data: [UInt8], skip: Int) -> [UInt8]? {
+        let n = data.count
+        let kn = key.count
         var ref: CCCryptorRef?
         let st: CCCryptorStatus = ctr.withUnsafeBytes { ivp in
             key.withUnsafeBytes { kp in
                 CCCryptorCreateWithMode(CCOperation(kCCDecrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES),
-                                        CCPadding(ccNoPadding), ivp.baseAddress, kp.baseAddress, key.count,
+                                        CCPadding(ccNoPadding), ivp.baseAddress, kp.baseAddress, kn,
                                         nil, 0, 0, CCModeOptions(kCCModeOptionCTR_BE), &ref)
             }
         }
@@ -112,14 +116,14 @@ enum PcdnClient {
                 }
             }
         }
-        var out = [UInt8](repeating: 0, count: data.count)
+        var out = [UInt8](repeating: 0, count: n)
         var moved = 0
         let st2: CCCryptorStatus = data.withUnsafeBytes { ip in
             out.withUnsafeMutableBytes { op in
-                CCCryptorUpdate(cryptor, ip.baseAddress, data.count, op.baseAddress, data.count, &moved)
+                CCCryptorUpdate(cryptor, ip.baseAddress, n, op.baseAddress, n, &moved)
             }
         }
-        guard st2 == CCCryptorStatus(kCCSuccess), moved == data.count else { return nil }
+        guard st2 == CCCryptorStatus(kCCSuccess), moved == n else { return nil }
         return out
     }
 
