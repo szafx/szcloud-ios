@@ -24,13 +24,13 @@ enum PcdnClient {
     /// 并行 worker 数（安卓 1.2.6 同款：手机实测 8 连接 6.7~16MB/s vs 4 连接 3.5~4.1）
     static let PARALLEL = 8
 
-    /// 慢节点阈值：1MiB 块 <256KiB/s → 冷却 60s 换节点（原 128KiB/s 太低换不掉 200-500KB/s 慢节点）
-    static let SLOW_BPS = 256.0 * 1024.0
+    /// 单连接慢节点阈值：1MiB 块 <128KiB/s → 冷却 60s 换节点（8 worker 分一条 peer 时单连接本就 200-400KB/s，别定太高）
+    static let SLOW_BPS = 128.0 * 1024.0
     /// 候选排序默认速度分（未知 peer = 中位）
     static let SCORE_DEFAULT = 400_000.0
-    /// 速度触发降级：连续 25s 瞬时 <350KiB/s → 放弃 PCDN 切通用路线（csl=0 时 CDN 更快）
-    static let SLOW_FALLBACK_BPS = 350.0 * 1024.0
-    static let SLOW_FALLBACK_SECS = 25.0
+    /// 总速度触发降级：5s 窗口均速 <1.2MB/s 且持续 20s → 放弃 PCDN 切通用路线（csl=0 时 CDN 5-8MB/s 更快）
+    static let SLOW_FALLBACK_BPS = 1.2 * 1024 * 1024
+    static let SLOW_FALLBACK_SECS = 20.0
 
     /// 在途 URLSession task 表（pause/cancel 时全量 cancel，毫秒级打断阻塞等待）
     private static let activeLock = NSLock()
@@ -679,6 +679,8 @@ enum PcdnClient {
         // 主线程：进度/速度 EMA（500ms 节拍）+ pause/cancel 打断在途请求
         var lastT = Date().timeIntervalSince1970
         var lastBytes = offset
+        var winT = lastT
+        var winBytes = offset
         var slowSince: Double = 0
         while group.wait(timeout: .now() + 0.1) == .timedOut {
             if t.cancelRequested { shared.setFailure(TaskManager.CanceledError()) }
@@ -690,18 +692,24 @@ enum PcdnClient {
                 t.done = cur
                 let inst = Double(cur - lastBytes) / (now - lastT)
                 t.speed = t.speed <= 0 ? Int64(inst) : Int64(Double(t.speed) * 0.6 + inst * 0.4)
-                // 速度触发降级：连续 ≥25s 瞬时 <350KiB/s → 放弃 PCDN 切通用路线（csl=0 时 CDN 更快）
-                if inst < SLOW_FALLBACK_BPS {
-                    if slowSince == 0 { slowSince = now }
+                lastT = now
+                lastBytes = cur
+            }
+            if now - winT >= 5.0 {
+                // 5s 窗口均速 <1.2MB/s 且持续 ≥20s → 切通用路线（csl=0 时 CDN 5-8MB/s 更快）
+                shared.lock.lock(); let cur = offset + shared.written; shared.lock.unlock()
+                let wbps = Double(cur - winBytes) / (now - winT)
+                if wbps < SLOW_FALLBACK_BPS {
+                    if slowSince == 0 { slowSince = winT }
                     else if now - slowSince >= SLOW_FALLBACK_SECS && shared.getFailure() == nil {
-                        shared.setFailure(IOException("pcdn 太慢(<350KB/s 连 25s) → 切通用路线"))
+                        shared.setFailure(IOException("pcdn 太慢(<1.2MB/s 连 20s) → 切通用路线"))
                         cancelAll()
                     }
                 } else {
                     slowSince = 0
                 }
-                lastT = now
-                lastBytes = cur
+                winT = now
+                winBytes = cur
             }
         }
         shared.lock.lock(); let finalDone = offset + shared.written; let contig = shared.contigNext; shared.lock.unlock()
