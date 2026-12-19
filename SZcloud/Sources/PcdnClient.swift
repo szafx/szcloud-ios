@@ -29,6 +29,97 @@ enum PcdnClient {
     /// 候选排序默认速度分（未知 peer = 中位）
     static let SCORE_DEFAULT = 400_000.0
 
+    // MARK: - 深度调度小模型（在线统计代价模型，安卓 SchedModel 的 1:1 移植）
+
+    /// 块级调度代价模型：回答「这一块走 PCDN 还是直接 CDN 补齐」。纯在线统计，无外部依赖。
+    /// - estPcdn(chunk): 该 chunk 的 PCDN 单块速度（EWMA，收缩到全局先验）
+    /// - estCdn(): CDN 补齐实测速度（EWMA；未知时用 csl 档位先验：0→5MB/s、100x→1MB/s、80→90KB/s）
+    /// - preferCdn: estPcdn < estCdn × 0.25（PCDN 预期比 CDN 慢 4 倍以上才跳过 PCDN）
+    /// - 每 32 块强制探测一次 PCDN（保持估计新鲜，防「一直 CDN 导致 PCDN 没样本」的反馈环）
+    final class SchedModel {
+        var gPcdn = 1.5e6            // 全局 PCDN 单块单连接速度 EWMA（先验 1.5MB/s，乐观→新文件先走 PCDN）
+        var cSpd = [Double](repeating: 0, count: 8)
+        var cCnt = [Int](repeating: 0, count: 8)
+        var cdn = 0.0                // CDN 补齐实测速度 EWMA（0=未测）
+        var cdnPrior = 0.0           // csl 档位先验
+        var cdnCsl = ""
+        var cdnLink = ""             // 缓存直链（避免每块 resolve）
+
+        func estPcdn(_ ch: Int) -> Double {
+            guard ch >= 0 && ch < 8 else { return gPcdn }
+            return (cSpd[ch] * Double(cCnt[ch]) + gPcdn * 2.0) / (Double(cCnt[ch]) + 2.0)
+        }
+
+        func estCdn() -> Double { cdn > 0 ? cdn : cdnPrior }
+
+        func preferCdn(_ ch: Int) -> Bool {
+            let ec = estCdn()
+            if ec <= 0 { return false }
+            return estPcdn(ch) < ec * 0.25
+        }
+
+        func notePcdn(_ ch: Int, _ bps: Double) {
+            gPcdn = gPcdn * 0.8 + bps * 0.2
+            if ch >= 0 && ch < 8 {
+                cSpd[ch] = cCnt[ch] == 0 ? bps : cSpd[ch] * 0.6 + bps * 0.4
+                if cCnt[ch] < 8 { cCnt[ch] += 1 }
+            }
+        }
+
+        func noteCdn(_ bps: Double) { cdn = cdn <= 0 ? bps : cdn * 0.6 + bps * 0.4 }
+
+        func noteCsl(_ csl: String) {
+            if csl.isEmpty { return }
+            cdnCsl = csl
+            if csl == "0" { cdnPrior = 5e6 }
+            else if csl.hasPrefix("100") { cdnPrior = 1e6 }
+            else if csl == "80" { cdnPrior = 90e3 }
+            else { cdnPrior = 1e6 }
+        }
+    }
+
+    /// 块 → 8 等分 chunk（与 peer ranges 的 8 等分对齐：chunk = ceil(units/8) 个 2MiB unit）
+    static func chunkOf(_ blockIdx: Int64, _ total: Int64) -> Int {
+        let units = max(Int64(1), (total + (2 << 20) - 1) / (2 << 20))
+        let cu = max(Int64(1), (units + 7) / 8)
+        let u = blockIdx * BLOCK / (2 << 20)
+        return Int(min(Int64(7), u / cu))
+    }
+
+    static func coverCount(_ peers: [PcdnPeer], _ b: Int64) -> Int {
+        var n = 0
+        for p in peers where p.covers(b) { n += 1 }
+        return n
+    }
+
+    static func csvSafe(_ s: String) -> String {
+        s.replacingOccurrences(of: ",", with: " ").replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+    }
+
+    private static let blockLogLock = NSLock()
+
+    /// 块级遥测：一行一条 CSV（Documents/Download/pcdn_blocks.log → 离线分析/调模型）
+    static func blockLog(_ line: String) {
+        blockLogLock.lock()
+        defer { blockLogLock.unlock() }
+        let fm = FileManager.default
+        let dir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Download")
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("pcdn_blocks.log")
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let sz = attrs[.size] as? NSNumber, sz.intValue > 500_000 {
+            try? fm.removeItem(at: url)
+        }
+        let data = Data((line + "\n").utf8)
+        if let h = try? FileHandle(forWritingTo: url) {
+            _ = try? h.seekToEnd()
+            try? h.write(contentsOf: data)
+            try? h.close()
+        } else {
+            try? data.write(to: url)
+        }
+    }
+
     /// 在途 URLSession task 表（pause/cancel 时全量 cancel，毫秒级打断阻塞等待）
     private static let activeLock = NSLock()
     private static var activeTasks: [URLSessionDataTask] = []
@@ -416,14 +507,36 @@ enum PcdnClient {
 
     struct BlockR { let data: Data; let crcOk: Bool; let keyversion: Int64 }
 
-    /// 区间级 CDN 补齐：官方直链（locatedownload，csl=0 或 origin=player csl=1001）Range 取 1MiB 明文块。
-    static func cdnFillBlock(t: BFTask, blockStart: Int64, size: Int) throws -> Data {
-        let glink = try BaiduSign.resolve(t.path)
+    /// 取 CDN 补齐直链：视频→ mediainfo dlna（csl=0 满速）；其余→ locatedownload resolve。
+    /// 结果缓存在模型里（同一文件的补齐块共用一条链；csl 档位喂给 estCdn 先验）。
+    static func ensureCdnLink(t: BFTask, model: SchedModel) throws -> String {
+        if !model.cdnLink.isEmpty { return model.cdnLink }
+        var link: String
+        if BaiduApi.isVideoName(t.name) {
+            do {
+                link = try BaiduApi.mediaInfo(t.path)
+                let csl = BaiduSign.cslOf(link)
+                model.noteCsl(csl.isEmpty ? "0" : csl)
+            } catch {
+                link = try BaiduSign.resolve(t.path)
+                model.noteCsl(BaiduSign.cslOf(link))
+            }
+        } else {
+            link = try BaiduSign.resolve(t.path)
+            model.noteCsl(BaiduSign.cslOf(link))
+        }
+        model.cdnLink = link
+        return link
+    }
+
+    /// 区间级 CDN 补齐：官方直链（locatedownload，csl=0 或 origin=player csl=1001；视频走 dlna）Range 取 1MiB 明文块。
+    static func cdnFillBlock(t: BFTask, blockStart: Int64, size: Int, model: SchedModel) throws -> Data {
+        let glink = try ensureCdnLink(t: t, model: model)
         guard !glink.isEmpty, let url = URL(string: glink) else { throw IOException("cdn 补齐: 直链非法") }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 20
-        req.setValue(BaiduSign.appUa(), forHTTPHeaderField: "User-Agent")
+        req.setValue(glink.contains("origin=dlna") ? BaiduApi.UA_DL : BaiduSign.appUa(), forHTTPHeaderField: "User-Agent")
         if !BaiduApi.cookie.isEmpty { req.setValue(BaiduApi.cookie, forHTTPHeaderField: "Cookie") }
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.setValue("bytes=\(blockStart)-\(blockStart + Int64(size) - 1)", forHTTPHeaderField: "Range")
@@ -591,6 +704,9 @@ enum PcdnClient {
         let shared = PcdnSharedState(next: firstBlock, peers: firstPeers)
         shared.doneBits = [Bool](repeating: false, count: Int(lastBlock - firstBlock + 1))
         shared.contigNext = firstBlock
+        // 深度调度小模型 + 先验：探一次 CDN 补齐直链（拿 csl 档位 → estCdn 先验）；失败不影响 PCDN 主流程
+        _ = try? ensureCdnLink(t: t, model: shared.model)
+        let streamT0 = Date().timeIntervalSince1970
 
         let group = DispatchGroup()
         for _ in 0..<nw {
@@ -611,9 +727,17 @@ enum PcdnClient {
 
                     var got: BlockR? = nil
                     var lastErr = ""
-                    // 深度调度前置判定：该块没有任何 peer 的 range 覆盖（8 等分 chunk 空档）→ 跳过 PCDN 尝试，直接 CDN 补齐
-                    shared.lock.lock(); let coveredNow = shared.peers.contains { $0.covers(b) }; shared.lock.unlock()
-                    for attempt in 0..<(coveredNow ? 2 : 0) where got == nil {
+                    // 深度调度小模型：覆盖计数 + 代价判定（cov=0 空档 / estP 远慢于 estC → 直接 CDN 补齐）
+                    shared.lock.lock()
+                    let cov = PcdnClient.coverCount(shared.peers, b)
+                    let ch = PcdnClient.chunkOf(b, total)
+                    let probe = (b & 31) == 0
+                    let skipPcdn = cov == 0 || (!probe && shared.model.preferCdn(ch))
+                    let budgetMs = max(2500.0, min(12000.0, Double(PcdnClient.BLOCK) * 2500.0 / max(shared.model.estPcdn(ch), 64000.0)))
+                    shared.lock.unlock()
+                    let deadline = Date().timeIntervalSince1970 + budgetMs / 1000.0
+                    for attempt in 0..<((cov > 0 && !skipPcdn) ? 2 : 0) where got == nil {
+                        if Date().timeIntervalSince1970 > deadline { break }
                         if attempt == 1 {
                             // 候选全灭 → 重调度一次（全局共享）+ 清坏点表再试
                             shared.lock.lock()
@@ -638,25 +762,31 @@ enum PcdnClient {
                         for p in cand {
                             if shared.getFailure() != nil { return }
                             if tried >= 6 { break }
+                            if Date().timeIntervalSince1970 > deadline { break }
                             tried += 1
+                            let tb = Date().timeIntervalSince1970
                             do {
-                                let tb = Date().timeIntervalSince1970
                                 let br = try fetchBlock(p, fgidHex: fgidHex, offset: blockStart, total: total, uk: uk)
                                 let fel = max(0.001, Date().timeIntervalSince1970 - tb)
                                 let bps = Double(br.data.count) / fel
                                 if !br.crcOk {
                                     lastErr = "crc"
                                     shared.lock.lock(); shared.coolUntil[pkey(p)] = Date().timeIntervalSince1970 + 60; shared.lock.unlock()
+                                    PcdnClient.blockLog("B,\(Int(Date().timeIntervalSince1970 * 1000)),\(b),\(ch),\(cov),\(p.publicIp),\(p.ipType),0,\(Int(fel * 1000)),crc,\(br.data.count)")
                                     continue
                                 }
-                                // 速度分 EWMA + 慢节点（<256KiB/s）冷却 60s（本块仍用）
+                                // 速度分 EWMA + 慢节点（<128KiB/s）冷却 60s（本块仍用）+ 小模型学习
                                 shared.lock.lock()
                                 let oldSc = shared.score[pkey(p)]
                                 shared.score[pkey(p)] = oldSc == nil ? bps : (oldSc! * 0.6 + bps * 0.4)
+                                shared.model.notePcdn(ch, bps)
+                                shared.pcdnBlocks += 1
+                                shared.pcdnBytes += Int64(br.data.count)
                                 shared.lock.unlock()
                                 if bps < SLOW_BPS {
                                     shared.lock.lock(); shared.coolUntil[pkey(p)] = Date().timeIntervalSince1970 + 60; shared.lock.unlock()
                                 }
+                                PcdnClient.blockLog("B,\(Int(Date().timeIntervalSince1970 * 1000)),\(b),\(ch),\(cov),\(p.publicIp),\(p.ipType),0,\(Int(fel * 1000)),ok,\(br.data.count)")
                                 got = br
                                 lastPeer = p
                                 break
@@ -665,6 +795,7 @@ enum PcdnClient {
                                 if t.pauseRequested { shared.setFailure(TaskManager.PausedError()); return }
                                 lastErr = "\(error)"
                                 shared.lock.lock(); shared.coolUntil[pkey(p)] = Date().timeIntervalSince1970 + 60; shared.lock.unlock()
+                                PcdnClient.blockLog("B,\(Int(Date().timeIntervalSince1970 * 1000)),\(b),\(ch),\(cov),\(p.publicIp),\(p.ipType),0,\(Int(max(0.001, Date().timeIntervalSince1970 - tb) * 1000)),fail,\(PcdnClient.csvSafe("\(error)"))")
                             }
                         }
                     }
@@ -679,10 +810,20 @@ enum PcdnClient {
                         do { plain = try decryptBlock(keyHex, ivHex, offset: blockStart, data: br.data) }
                         catch { shared.setFailure(error); return }
                     } else {
-                        // ★ 区间级混合：这一块 PCDN 拿不到（无 peer 覆盖空档 / 候选全灭）→ 只这一块用官方直链 CDN 补齐，
+                        // ★ 区间级混合：这一块 PCDN 拿不到（空档 / 模型判慢 / 候选全灭）→ 只这一块用官方直链 CDN 补齐，
                         //   后续块继续走 PCDN（不再整体降级到通用路线）
-                        do { plain = try cdnFillBlock(t: t, blockStart: blockStart, size: Int(min(BLOCK, total - blockStart))) }
-                        catch {
+                        do {
+                            let tc = Date().timeIntervalSince1970
+                            plain = try cdnFillBlock(t: t, blockStart: blockStart, size: Int(min(BLOCK, total - blockStart)), model: shared.model)
+                            let cms = max(0.001, Date().timeIntervalSince1970 - tc)
+                            shared.lock.lock()
+                            shared.model.noteCdn(Double(plain.count) / cms)   // ★ 小模型学习：CDN 补齐实测速度
+                            shared.cdnBlocks += 1
+                            shared.cdnBytes += Int64(plain.count)
+                            let cslNow = shared.model.cdnCsl
+                            shared.lock.unlock()
+                            PcdnClient.blockLog("C,\(Int(Date().timeIntervalSince1970 * 1000)),\(b),\(ch),\(cov),\(cov == 0 ? "gap" : (skipPcdn ? "model" : "fill")),\(Int(cms * 1000)),\(plain.count),\(cslNow)")
+                        } catch {
                             shared.setFailure(IOException("pcdn 拉块失败: \(lastErr)；cdn 补齐: \(error)"))
                             return
                         }
@@ -732,6 +873,11 @@ enum PcdnClient {
         shared.lock.lock(); let finalDone = offset + shared.written; let contig = shared.contigNext; shared.lock.unlock()
         t.done = finalDone   // 收尾对账（最后一个 500ms 节拍可能没覆盖到 100%）
         t.speed = 0
+        shared.lock.lock()
+        let pb = shared.pcdnBlocks, cb = shared.cdnBlocks, pby = shared.pcdnBytes, cby = shared.cdnBytes
+        let cslNow = shared.model.cdnCsl
+        shared.lock.unlock()
+        PcdnClient.blockLog("T,\(Int(Date().timeIntervalSince1970 * 1000)),\(PcdnClient.csvSafe(t.saveName.isEmpty ? t.name : t.saveName)),\(total),\(Int((Date().timeIntervalSince1970 - streamT0) * 1000)),\(pb),\(cb),\(pby),\(cby),\(shared.getFailure() == nil ? "ok" : "fail"),\(cslNow)")
         if let e = shared.getFailure() {
             // 失败/暂停/降级：.part 截回「连续完整」前缀（并行写块跳号留洞 → 续传/降级后文件损坏）
             let contigEnd = max(offset, min(total, contig * BLOCK))
@@ -754,6 +900,12 @@ private final class PcdnSharedState {
     var doneBits: [Bool] = []               // 已完成块位图（连续前缀对账）
     var contigNext: Int64 = 0
     var requeried = false
+    // 深度调度小模型 + 块级统计（收尾汇总写 pcdn_blocks.log）
+    let model = PcdnClient.SchedModel()
+    var pcdnBlocks: Int64 = 0
+    var cdnBlocks: Int64 = 0
+    var pcdnBytes: Int64 = 0
+    var cdnBytes: Int64 = 0
 
     init(next: Int64, peers: [PcdnClient.PcdnPeer]) {
         self.next = next
