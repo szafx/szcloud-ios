@@ -602,7 +602,7 @@ enum PcdnClient {
         guard let url = URL(string: urlStr) else { throw IOException("pcdn peer URL 非法") }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 12
+        req.timeoutInterval = 8    // 1.2.14: 12→8（对齐 1MiB@128KiB/s 看门狗）
         req.httpBody = Data(body)
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         req.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
@@ -616,6 +616,61 @@ enum PcdnClient {
         if let cs = hdrs["content-crc"], let cv = UInt32(cs) { crcOk = crc32(data) == cv }
         let kv = hdrs["keyversion"].flatMap { Int64($0) } ?? 0
         return BlockR(data: data, crcOk: crcOk, keyversion: kv)
+    }
+
+    // MARK: - hedge 对冲竞速（1.2.14）
+
+    struct HedgeOutcome {
+        var br: BlockR?      // PCDN 赢
+        var cdn: Data?       // CDN 补齐先回
+        var cdnSec: Double
+    }
+
+    /// 首选 peer 3.5s 无响应 → 并行发同块 CDN 补齐竞速，谁先成功用谁（治 24s 坏节点空窗）
+    static let HEDGE_MS: Int = 3500
+
+    static func fetchWithHedge(t: BFTask, p: PcdnPeer, fgidHex: String, offset: Int64, total: Int64, uk: Int64, model: SchedModel) throws -> HedgeOutcome {
+        let sem = DispatchSemaphore(value: 0)
+        var res: BlockR? = nil
+        var err: Error? = nil
+        DispatchQueue.global(qos: .utility).async {
+            do { res = try fetchBlock(p, fgidHex: fgidHex, offset: offset, total: total, uk: uk) }
+            catch { err = error }
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + .milliseconds(HEDGE_MS)) == .success {
+            if let r = res { return HedgeOutcome(br: r, cdn: nil, cdnSec: 0) }
+            let e: Error = err ?? IOException("pcdn fetch error")
+            throw e
+        }
+        // PCDN 3.5s 没回 → 并行 CDN 补齐
+        let sem2 = DispatchSemaphore(value: 0)
+        var cdnData: Data? = nil
+        let cdnStart = Date().timeIntervalSince1970
+        DispatchQueue.global(qos: .utility).async {
+            cdnData = try? cdnFillBlock(t: t, blockStart: offset, size: Int(min(BLOCK, total - offset)), model: model)
+            sem2.signal()
+        }
+        while true {
+            if t.cancelRequested { throw TaskManager.CanceledError() }
+            if t.pauseRequested { throw TaskManager.PausedError() }
+            if sem.wait(timeout: .now() + .milliseconds(40)) == .success {
+                if let r = res { return HedgeOutcome(br: r, cdn: nil, cdnSec: 0) }
+                // PCDN 失败 → 等 CDN 结果
+                _ = sem2.wait(timeout: .now() + .seconds(15))
+                if let d = cdnData {
+                    return HedgeOutcome(br: nil, cdn: d, cdnSec: max(0.001, Date().timeIntervalSince1970 - cdnStart))
+                }
+                let e: Error = err ?? IOException("hedge: both failed")
+                throw e
+            }
+            if sem2.wait(timeout: .now() + .milliseconds(1)) == .success {
+                if let d = cdnData {
+                    return HedgeOutcome(br: nil, cdn: d, cdnSec: max(0.001, Date().timeIntervalSince1970 - cdnStart))
+                }
+                // CDN 也失败 → 继续等 PCDN（sem 轮询）
+            }
+        }
     }
 
     /// 最近一次 httpSend 的底层错误（诊断：NSURLError 描述，空=无）
@@ -652,9 +707,9 @@ enum PcdnClient {
         }
         activeLock.lock(); activeTasks.append(task); activeLock.unlock()
         task.resume()
-        if sem.wait(timeout: .now() + 12) == .timedOut {
-            task.cancel()   // 主动看门狗：12s 拉不完 1MiB（<87KiB/s）→ 掐断换节点
-            PcdnClient.lastHttpErr = "sem timeout 12s"
+        if sem.wait(timeout: .now() + 8) == .timedOut {
+            task.cancel()   // 主动看门狗：8s 拉不完 1MiB（<128KiB/s）→ 掐断换节点（1.2.14: 12→8）
+            PcdnClient.lastHttpErr = "sem timeout 8s"
         }
         activeLock.lock(); activeTasks.removeAll { $0 === task }; activeLock.unlock()
         return (code, out, hdrs)
@@ -770,6 +825,7 @@ enum PcdnClient {
                     let blockStart = b * BLOCK
 
                     var got: BlockR? = nil
+                    var hedgePlain: Data? = nil   // ★ 1.2.14 hedge：CDN 补齐竞速先回的数据
                     var lastErr = ""
                     // 深度调度小模型：覆盖计数 + 代价判定（cov=0 空档 / estP 远慢于 estC → 直接 CDN 补齐）
                     shared.lock.lock()
@@ -781,7 +837,7 @@ enum PcdnClient {
                     let budgetMs = max(2500.0, min(12000.0, Double(PcdnClient.BLOCK) * 2500.0 / max(shared.model.estPcdn(ch), 64000.0)))
                     shared.lock.unlock()
                     let deadline = Date().timeIntervalSince1970 + budgetMs / 1000.0
-                    for attempt in 0..<((cov > 0 && !skipPcdn) ? 2 : 0) where got == nil {
+                    for attempt in 0..<((cov > 0 && !skipPcdn) ? 2 : 0) where got == nil && hedgePlain == nil {
                         if Date().timeIntervalSince1970 > deadline { break }
                         if attempt == 1 {
                             // 候选全灭 → 重调度一次（全局共享）+ 清坏点表再试
@@ -811,7 +867,25 @@ enum PcdnClient {
                             tried += 1
                             let tb = Date().timeIntervalSince1970
                             do {
-                                let br = try fetchBlock(p, fgidHex: fgidHex, offset: blockStart, total: total, uk: uk)
+                                var br: BlockR
+                                if tried == 1 {
+                                    // ★ 1.2.14 hedge：首选 peer 3.5s 没回 → 并行 CDN 补齐竞速，谁先成功用谁
+                                    let ho = try fetchWithHedge(t: t, p: p, fgidHex: fgidHex, offset: blockStart, total: total, uk: uk, model: shared.model)
+                                    if let cd = ho.cdn {
+                                        hedgePlain = cd
+                                        shared.lock.lock()
+                                        shared.model.noteCdn(Double(cd.count) / max(0.001, ho.cdnSec))
+                                        shared.cdnBlocks += 1
+                                        shared.cdnBytes += Int64(cd.count)
+                                        let cslNow = shared.model.cdnCsl
+                                        shared.lock.unlock()
+                                        PcdnClient.blockLog("C,\(Int(Date().timeIntervalSince1970 * 1000)),\(b),\(ch),\(cov),hedge,\(Int(ho.cdnSec * 1000)),\(cd.count),\(cslNow)")
+                                        break
+                                    }
+                                    br = ho.br!
+                                } else {
+                                    br = try fetchBlock(p, fgidHex: fgidHex, offset: blockStart, total: total, uk: uk)
+                                }
                                 let fel = max(0.001, Date().timeIntervalSince1970 - tb)
                                 let bps = Double(br.data.count) / fel
                                 if !br.crcOk {
@@ -845,7 +919,9 @@ enum PcdnClient {
                         }
                     }
                     let plain: Data
-                    if let br = got {
+                    if let hp = hedgePlain {
+                        plain = hp
+                    } else if let br = got {
                         guard let key = pickKey(keys, version: br.keyversion),
                               let keyHex = key["key"] as? String, let ivHex = key["algorithm_iv"] as? String,
                               !keyHex.isEmpty, !ivHex.isEmpty else {
