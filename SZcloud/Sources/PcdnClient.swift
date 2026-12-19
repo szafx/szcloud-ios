@@ -21,8 +21,8 @@ enum PcdnClient {
     static let TP_F16: UInt64 = 3989418688
     static let TP_F17: UInt64 = 3948775256
 
-    /// 并行 worker 数（安卓 1.2.5 同款：PC 实测 4 连接 ≈4.8MiB/s vs 单连接 ≈1.9）
-    static let PARALLEL = 4
+    /// 并行 worker 数（安卓 1.2.6 同款：手机实测 8 连接 6.7~16MB/s vs 4 连接 3.5~4.1）
+    static let PARALLEL = 8
 
     /// 在途 URLSession task 表（pause/cancel 时全量 cancel，毫秒级打断阻塞等待）
     private static let activeLock = NSLock()
