@@ -102,9 +102,25 @@ final class TaskManager: ObservableObject {
         streamerLock.lock(); activeStreamer = s; streamerLock.unlock()
     }
 
+    private var parStreamers: [HTTPStreamer] = []   // 并行分块（1.2.15）在途 streamer 集合
+
+    private func addParStreamer(_ s: HTTPStreamer) {
+        streamerLock.lock(); parStreamers.append(s); streamerLock.unlock()
+    }
+
+    private func removeParStreamer(_ s: HTTPStreamer) {
+        streamerLock.lock(); parStreamers.removeAll { $0 === s }; streamerLock.unlock()
+    }
+
+    private func abortParStreamers() {
+        streamerLock.lock(); let ss = parStreamers; streamerLock.unlock()
+        for x in ss { x.abort() }
+    }
+
     private func abortActiveStreamer() {
         streamerLock.lock(); let s = activeStreamer; streamerLock.unlock()
         s?.abort()
+        abortParStreamers()      // 并行分块（1.2.15）的在途请求
         PcdnClient.cancelAll()   // PCDN 并行 worker 的在途 URLSession task 也掐断
     }
 
@@ -422,7 +438,7 @@ final class TaskManager: ObservableObject {
                                 t.route = TaskManager.ROUTE_FAST
                                 persist()
                                 r = rr
-                                try download(t, dlink: rr.dlink, chunk: 0, ua: BaiduApi.UA_DL)
+                                try download(t, dlink: rr.dlink, chunk: BaiduSign.CHUNK, ua: BaiduApi.UA_DL)   // 1.2.15: 多媒体路线也走并行分块
                                 done = true
                             }
                         } catch let e as PausedError { throw e
@@ -701,7 +717,12 @@ final class TaskManager: ObservableObject {
             if t.cancelRequested { throw CanceledError() }
             do {
                 if chunk > 0 {
-                    try streamChunked(t, dlink: dlink, fh: fh, offset: offset, total: total, limit: limit, chunk: chunk, ua: ua)
+                    // 1.2.15: 通用路线(csl=0/1001) 与 dlna 走 IDM 式并行分块（csl=80 并行无效→保持单连接串行）
+                    if limit <= 0 && !dlink.contains("csl=80") {
+                        try streamParallel(t, dlink: dlink, fh: fh, offset: offset, total: total, chunk: chunk, ua: ua)
+                    } else {
+                        try streamChunked(t, dlink: dlink, fh: fh, offset: offset, total: total, limit: limit, chunk: chunk, ua: ua)
+                    }
                 } else {
                     try streamOnce(t, dlink: dlink, fh: fh, offset: offset, total: total, limit: limit, ua: ua)
                 }
@@ -876,6 +897,132 @@ final class TaskManager: ObservableObject {
             }
             if got < want { throw IOException("分块提前结束 \(pos)/\(total)") }
             _ = want
+        }
+    }
+
+    /// IDM 式并行分块下载（1.2.15）：chunk(4MB) 块 × N 线程 Range 并发，乱序写 .part；
+    /// 失败/暂停截回连续完整前缀（续传从 part 长度按块对齐重来）。csl=1001 风险大→4 线程，其余 8。
+    private func streamParallel(_ t: BFTask, dlink: String, fh: FileHandle, offset: Int64, total: Int64, chunk: Int64, ua: String) throws {
+        let NW = dlink.contains("csl=100") ? 4 : 8
+        var off = offset / chunk * chunk           // 对齐到块边界（不足一块的残段作废重下）
+        if off != offset {
+            try? fh.truncate(atOffset: UInt64(off))
+            t.done = off
+        }
+        let firstBlock = off / chunk
+        let lastBlock = (total - 1) / chunk
+        let lock = NSLock()
+        var next = firstBlock
+        var failure: Error? = nil
+        var doneBits = [Bool](repeating: false, count: Int(lastBlock - firstBlock + 1))
+        var contigNext = firstBlock
+        var written: Int64 = 0
+        let nw = min(NW, Int(lastBlock - firstBlock + 1))
+        let group = DispatchGroup()
+        for _ in 0..<nw {
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                defer { group.leave() }
+                let streamer = HTTPStreamer()
+                self.addParStreamer(streamer)
+                defer { self.removeParStreamer(streamer); streamer.finish() }
+                while true {
+                    lock.lock()
+                    let failedNow = failure != nil
+                    lock.unlock()
+                    if failedNow { return }
+                    if t.cancelRequested { lock.lock(); if failure == nil { failure = CanceledError() }; lock.unlock(); return }
+                    if t.pauseRequested { lock.lock(); if failure == nil { failure = PausedError() }; lock.unlock(); return }
+                    lock.lock()
+                    let b = next
+                    next += 1
+                    lock.unlock()
+                    if b > lastBlock { return }
+                    let lo = b * chunk
+                    let hi = min(total, lo + chunk)
+                    let want = Int(hi - lo)
+                    var data: Data? = nil
+                    var lastE: Error? = nil
+                    for _ in 0..<3 where data == nil {
+                        if t.cancelRequested { lock.lock(); if failure == nil { failure = CanceledError() }; lock.unlock(); return }
+                        if t.pauseRequested { lock.lock(); if failure == nil { failure = PausedError() }; lock.unlock(); return }
+                        guard let url = URL(string: dlink) else { break }
+                        var req = URLRequest(url: url)
+                        req.httpMethod = "GET"
+                        req.timeoutInterval = 60
+                        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                        if !BaiduApi.cookie.isEmpty { req.setValue(BaiduApi.cookie, forHTTPHeaderField: "Cookie") }
+                        req.setValue("bytes=\(lo)-\(hi - 1)", forHTTPHeaderField: "Range")
+                        var buf = Data()
+                        buf.reserveCapacity(want)
+                        do {
+                            let code = try streamer.run(req) { piece in
+                                if buf.count < want { buf.append(piece.prefix(want - buf.count)) }
+                            }
+                            if code == 200 && lo > 0 { throw IOException("Range 被忽略") }
+                            if code != 206 && code != 200 { throw IOException("HTTP \(code)") }
+                            if buf.count < want { throw IOException("短读 \(buf.count)/\(want)") }
+                            data = buf
+                        } catch {
+                            if t.pauseRequested || t.cancelRequested {
+                                lock.lock(); if failure == nil { failure = t.cancelRequested ? CanceledError() : PausedError() }; lock.unlock()
+                                return
+                            }
+                            lastE = error
+                            Thread.sleep(forTimeInterval: 0.8)
+                        }
+                    }
+                    guard let blockData = data else {
+                        lock.lock(); if failure == nil { failure = lastE ?? IOException("block fail") }; lock.unlock()
+                        return
+                    }
+                    lock.lock()
+                    do {
+                        try fh.seek(toOffset: UInt64(lo))
+                        try fh.write(contentsOf: blockData)
+                    } catch {
+                        if failure == nil { failure = error }
+                        lock.unlock()
+                        return
+                    }
+                    written += Int64(want)
+                    doneBits[Int(b - firstBlock)] = true
+                    while contigNext <= lastBlock && doneBits[Int(contigNext - firstBlock)] { contigNext += 1 }
+                    lock.unlock()
+                }
+            }
+        }
+        // 主线程：进度/速度 EMA（500ms 节拍）+ 暂停/取消打断
+        var lastT = Date().timeIntervalSince1970
+        var lastBytes = off
+        while group.wait(timeout: .now() + 0.1) == .timedOut {
+            if t.cancelRequested { lock.lock(); if failure == nil { failure = CanceledError() }; lock.unlock() }
+            if t.pauseRequested { lock.lock(); if failure == nil { failure = PausedError() }; lock.unlock() }
+            lock.lock(); let bad = failure != nil; lock.unlock()
+            if bad { abortParStreamers() }
+            let now = Date().timeIntervalSince1970
+            if now - lastT >= 0.5 {
+                lock.lock(); let cur = off + written; lock.unlock()
+                t.done = cur
+                let inst = Double(cur - lastBytes) / (now - lastT)
+                t.speed = t.speed <= 0 ? Int64(inst) : Int64(Double(t.speed) * 0.6 + inst * 0.4)
+                lastT = now
+                lastBytes = cur
+            }
+        }
+        lock.lock()
+        let fin = off + written
+        let cn = contigNext
+        let errFin = failure
+        lock.unlock()
+        t.done = fin
+        t.speed = 0
+        if let e = errFin {
+            // 失败/暂停：.part 截回连续完整前缀（并行写块跳号留洞 → 续传/重试后文件损坏）
+            let contigEnd = max(off, min(total, cn * chunk))
+            try? fh.truncate(atOffset: UInt64(contigEnd))
+            t.done = contigEnd
+            throw e
         }
     }
 
