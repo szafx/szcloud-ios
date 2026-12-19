@@ -903,7 +903,7 @@ final class TaskManager: ObservableObject {
     /// IDM 式并行分块下载（1.2.15）：chunk(4MB) 块 × N 线程 Range 并发，乱序写 .part；
     /// 失败/暂停截回连续完整前缀（续传从 part 长度按块对齐重来）。csl=1001 风险大→4 线程，其余 8。
     private func streamParallel(_ t: BFTask, dlink: String, fh: FileHandle, offset: Int64, total: Int64, chunk: Int64, ua: String) throws {
-        let NW = dlink.contains("csl=100") ? 4 : 8
+        let NW = dlink.contains("csl=100") ? 4 : 16   // 1.2.16: csl=0/dlna 16 路
         var off = offset / chunk * chunk           // 对齐到块边界（不足一块的残段作废重下）
         if off != offset {
             try? fh.truncate(atOffset: UInt64(off))
