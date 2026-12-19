@@ -307,8 +307,8 @@ final class TaskManager: ObservableObject {
 
     // MARK: - 下载执行（单 worker 串行）
 
-    private struct CanceledError: Error {}
-    private struct PausedError: Error {}
+    struct CanceledError: Error {}
+    struct PausedError: Error {}
 
     private func is31329(_ e: Error) -> Bool {
         (e as? IOException)?.message.contains("31329") == true

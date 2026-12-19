@@ -487,8 +487,8 @@ enum PcdnClient {
         var lastPeer: PcdnPeer? = nil
         var requery = 0
         while pos < total {
-            if t.cancelRequested { throw CanceledError() }
-            if t.pauseRequested { throw PausedError() }
+            if t.cancelRequested { throw TaskManager.CanceledError() }
+            if t.pauseRequested { throw TaskManager.PausedError() }
             let blockStart = (pos / BLOCK) * BLOCK
             let blockIdx = blockStart / BLOCK
             var cand: [PcdnPeer] = []
