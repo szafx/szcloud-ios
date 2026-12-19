@@ -105,6 +105,7 @@ final class TaskManager: ObservableObject {
     private func abortActiveStreamer() {
         streamerLock.lock(); let s = activeStreamer; streamerLock.unlock()
         s?.abort()
+        PcdnClient.cancelAll()   // PCDN 并行 worker 的在途 URLSession task 也掐断
     }
 
     private init() {

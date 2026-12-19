@@ -21,6 +21,21 @@ enum PcdnClient {
     static let TP_F16: UInt64 = 3989418688
     static let TP_F17: UInt64 = 3948775256
 
+    /// 并行 worker 数（安卓 1.2.5 同款：PC 实测 4 连接 ≈4.8MiB/s vs 单连接 ≈1.9）
+    static let PARALLEL = 4
+
+    /// 在途 URLSession task 表（pause/cancel 时全量 cancel，毫秒级打断阻塞等待）
+    private static let activeLock = NSLock()
+    private static var activeTasks: [URLSessionDataTask] = []
+
+    static func cancelAll() {
+        activeLock.lock()
+        let ts = activeTasks
+        activeTasks.removeAll()
+        activeLock.unlock()
+        for x in ts { x.cancel() }
+    }
+
     // MARK: - 基础工具
 
     static func hex(_ s: String) -> [UInt8] {
@@ -425,7 +440,7 @@ enum PcdnClient {
         var code = -1
         var out = Data()
         var hdrs: [String: String] = [:]
-        URLSession.shared.dataTask(with: req) { d, resp, _ in
+        let task = URLSession.shared.dataTask(with: req) { d, resp, _ in
             if let h = resp as? HTTPURLResponse {
                 code = h.statusCode
                 for (k, v) in h.allHeaderFields {
@@ -434,8 +449,11 @@ enum PcdnClient {
             }
             if let d = d { out = d }
             sem.signal()
-        }.resume()
+        }
+        activeLock.lock(); activeTasks.append(task); activeLock.unlock()
+        task.resume()
         _ = sem.wait(timeout: .now() + 20)
+        activeLock.lock(); activeTasks.removeAll { $0 === task }; activeLock.unlock()
         return (code, out, hdrs)
     }
 
@@ -477,68 +495,180 @@ enum PcdnClient {
         return Data(out)
     }
 
-    // MARK: - 主循环：PCDN 分块下载
+    // MARK: - 主循环：PCDN 分块下载（多连接并行）
 
-    /// 从 offset 起顺序拉块解密写入 fh（pause/cancel 抛 PausedError/CanceledError）
+    static func pkey(_ p: PcdnPeer) -> String { "\(p.host):\(p.port())" }
+
+    /// 候选 peer：lastPeer 优先，其次覆盖本块的（去重、跳过 bad）；一个都没有则全量兜底
+    static func candidates(_ peers: [PcdnPeer], _ bad: Set<String>, _ blockIdx: Int64, _ lastPeer: PcdnPeer?) -> [PcdnPeer] {
+        var cand: [PcdnPeer] = []
+        if let lp = lastPeer, lp.covers(blockIdx), !bad.contains(pkey(lp)) { cand.append(lp) }
+        for p in peers where p.covers(blockIdx) {
+            if bad.contains(pkey(p)) { continue }
+            if !cand.contains(where: { pkey($0) == pkey(p) }) { cand.append(p) }
+        }
+        if cand.isEmpty {
+            for p in peers where !cand.contains(where: { pkey($0) == pkey(p) }) { cand.append(p) }
+        }
+        return cand
+    }
+
+    /// 从 offset 起顺序拉块解密写入 fh。PARALLEL 个 worker 并行（各自 keep-alive、同 peer 优先），
+    /// 块用共享计数器动态分配；失败节点进 bad 表；全候选失败 → 重调度一次重试。
+    /// pause/cancel 抛 PausedError/CanceledError（TaskManager.abortActiveStreamer → cancelAll 打断在途请求）。
     static func stream(t: BFTask, fh: FileHandle, offset: Int64, total: Int64, fgidHex: String) throws {
         let uk = try getUk()
-        var peers = try queryPeers(fgidHex: fgidHex, fileSize: total, uk: uk)
-        if peers.isEmpty { throw IOException("pcdn 无可用节点") }
+        let firstPeers = try queryPeers(fgidHex: fgidHex, fileSize: total, uk: uk)
+        if firstPeers.isEmpty { throw IOException("pcdn 无可用节点") }
         let keys = try encryptKeys(t.path)
-        var pos = offset
-        var lastT = Date().timeIntervalSince1970
-        var lastBytes = pos
-        var lastPeer: PcdnPeer? = nil
-        var requery = 0
-        while pos < total {
-            if t.cancelRequested { throw TaskManager.CanceledError() }
-            if t.pauseRequested { throw TaskManager.PausedError() }
-            let blockStart = (pos / BLOCK) * BLOCK
-            let blockIdx = blockStart / BLOCK
-            var cand: [PcdnPeer] = []
-            if let lp = lastPeer, lp.covers(blockIdx) { cand.append(lp) }
-            for p in peers where p.covers(blockIdx) {
-                if !cand.contains(where: { $0.host == p.host && $0.port() == p.port() }) { cand.append(p) }
-            }
-            if cand.isEmpty { cand = peers }
-            var got: BlockR? = nil
-            var lastErr = ""
-            for p in cand.prefix(6) {
-                do {
-                    let br = try fetchBlock(p, fgidHex: fgidHex, offset: blockStart, total: total, uk: uk)
-                    if !br.crcOk { lastErr = "crc"; continue }
-                    got = br
-                    lastPeer = p
-                    break
-                } catch { lastErr = "\(error)" }
-            }
-            guard let br = got else {
-                if requery < 1 {
-                    requery += 1
-                    peers = try queryPeers(fgidHex: fgidHex, fileSize: total, uk: uk)
-                    if peers.isEmpty { throw IOException("pcdn 重调度无节点: \(lastErr)") }
-                    continue
+
+        let firstBlock = offset / BLOCK
+        let lastBlock = (total - 1) / BLOCK
+        let nw = min(PARALLEL, Int(lastBlock - firstBlock + 1))
+        let shared = PcdnSharedState(next: firstBlock, peers: firstPeers)
+
+        let group = DispatchGroup()
+        for _ in 0..<nw {
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                defer { group.leave() }
+                var lastPeer: PcdnPeer? = nil
+                while true {
+                    if shared.getFailure() != nil { return }
+                    if t.cancelRequested { shared.setFailure(TaskManager.CanceledError()); return }
+                    if t.pauseRequested { shared.setFailure(TaskManager.PausedError()); return }
+                    shared.lock.lock()
+                    let b = shared.next
+                    shared.next += 1
+                    shared.lock.unlock()
+                    if b > lastBlock { return }
+                    let blockStart = b * BLOCK
+
+                    var got: BlockR? = nil
+                    var lastErr = ""
+                    for attempt in 0..<2 where got == nil {
+                        if attempt == 1 {
+                            // 候选全灭 → 重调度一次（全局共享）+ 清坏点表再试
+                            shared.lock.lock()
+                            let doRequery = !shared.requeried
+                            shared.requeried = true
+                            shared.bad.removeAll()
+                            shared.lock.unlock()
+                            if doRequery {
+                                do {
+                                    let np = try queryPeers(fgidHex: fgidHex, fileSize: total, uk: uk)
+                                    if !np.isEmpty { shared.lock.lock(); shared.peers = np; shared.lock.unlock() }
+                                } catch { lastErr = "\(error)" }
+                            }
+                        }
+                        shared.lock.lock()
+                        let peersSnap = shared.peers
+                        let badSnap = shared.bad
+                        shared.lock.unlock()
+                        let cand = candidates(peersSnap, badSnap, b, lastPeer)
+                        var tried = 0
+                        for p in cand {
+                            if shared.getFailure() != nil { return }
+                            if tried >= 6 { break }
+                            tried += 1
+                            do {
+                                let br = try fetchBlock(p, fgidHex: fgidHex, offset: blockStart, total: total, uk: uk)
+                                if !br.crcOk {
+                                    lastErr = "crc"
+                                    shared.lock.lock(); shared.bad.insert(pkey(p)); shared.lock.unlock()
+                                    continue
+                                }
+                                got = br
+                                lastPeer = p
+                                break
+                            } catch {
+                                if t.cancelRequested { shared.setFailure(TaskManager.CanceledError()); return }
+                                if t.pauseRequested { shared.setFailure(TaskManager.PausedError()); return }
+                                lastErr = "\(error)"
+                                shared.lock.lock(); shared.bad.insert(pkey(p)); shared.lock.unlock()
+                            }
+                        }
+                    }
+                    guard let br = got else {
+                        shared.setFailure(IOException("pcdn 拉块失败: \(lastErr)"))
+                        return
+                    }
+                    guard let key = pickKey(keys, version: br.keyversion),
+                          let keyHex = key["key"] as? String, let ivHex = key["algorithm_iv"] as? String,
+                          !keyHex.isEmpty, !ivHex.isEmpty else {
+                        shared.setFailure(IOException("pcdn 密钥缺失"))
+                        return
+                    }
+                    let plain: Data
+                    do { plain = try decryptBlock(keyHex, ivHex, offset: blockStart, data: br.data) }
+                    catch { shared.setFailure(error); return }
+                    let lo = max(offset, blockStart)
+                    let hi = min(total, blockStart + Int64(br.data.count))
+                    let from = Int(lo - blockStart)
+                    let len = Int(hi - lo)
+                    if len <= 0 { continue }
+                    shared.lock.lock()
+                    do {
+                        try fh.seek(toOffset: UInt64(lo))
+                        try fh.write(contentsOf: plain.subdata(in: from..<(from + len)))
+                        shared.written += Int64(len)
+                        shared.lock.unlock()
+                    } catch {
+                        shared.lock.unlock()
+                        shared.setFailure(error)
+                        return
+                    }
                 }
-                throw IOException("pcdn 拉块失败: \(lastErr)")
-            }
-            guard let key = pickKey(keys, version: br.keyversion),
-                  let keyHex = key["key"] as? String, let ivHex = key["algorithm_iv"] as? String,
-                  !keyHex.isEmpty, !ivHex.isEmpty else { throw IOException("pcdn 密钥缺失") }
-            let plain = try decryptBlock(keyHex, ivHex, offset: blockStart, data: br.data)
-            let fromInBlock = Int(pos - blockStart)
-            let take = min(plain.count - fromInBlock, Int(total - pos))
-            if take <= 0 { throw IOException("pcdn 解密长度异常") }
-            try fh.write(contentsOf: plain.subdata(in: fromInBlock..<(fromInBlock + take)))
-            pos += Int64(take)
-            t.done = pos
-            let now = Date().timeIntervalSince1970
-            if now - lastT >= 0.5 {
-                let inst = Double(pos - lastBytes) / (now - lastT)
-                t.speed = t.speed <= 0 ? Int64(inst) : Int64(Double(t.speed) * 0.6 + inst * 0.4)
-                lastT = now
-                lastBytes = pos
             }
         }
+
+        // 主线程：进度/速度 EMA（500ms 节拍）+ pause/cancel 打断在途请求
+        var lastT = Date().timeIntervalSince1970
+        var lastBytes = offset
+        while group.wait(timeout: .now() + 0.1) == .timedOut {
+            if t.cancelRequested { shared.setFailure(TaskManager.CanceledError()) }
+            if t.pauseRequested { shared.setFailure(TaskManager.PausedError()) }
+            if shared.getFailure() != nil { cancelAll() }
+            let now = Date().timeIntervalSince1970
+            if now - lastT >= 0.5 {
+                shared.lock.lock(); let cur = offset + shared.written; shared.lock.unlock()
+                t.done = cur
+                let inst = Double(cur - lastBytes) / (now - lastT)
+                t.speed = t.speed <= 0 ? Int64(inst) : Int64(Double(t.speed) * 0.6 + inst * 0.4)
+                lastT = now
+                lastBytes = cur
+            }
+        }
+        shared.lock.lock(); let finalDone = offset + shared.written; shared.lock.unlock()
+        t.done = finalDone   // 收尾对账（最后一个 500ms 节拍可能没覆盖到 100%）
         t.speed = 0
+        if let e = shared.getFailure() { throw e }
+    }
+}
+
+/// PcdnClient.stream 的并行 worker 共享状态
+private final class PcdnSharedState {
+    let lock = NSLock()
+    var next: Int64
+    var written: Int64 = 0
+    var failure: Error? = nil
+    var peers: [PcdnClient.PcdnPeer]
+    var bad = Set<String>()
+    var requeried = false
+
+    init(next: Int64, peers: [PcdnClient.PcdnPeer]) {
+        self.next = next
+        self.peers = peers
+    }
+
+    func setFailure(_ e: Error) {
+        lock.lock()
+        if failure == nil { failure = e }
+        lock.unlock()
+    }
+
+    func getFailure() -> Error? {
+        lock.lock(); defer { lock.unlock() }
+        return failure
     }
 }
