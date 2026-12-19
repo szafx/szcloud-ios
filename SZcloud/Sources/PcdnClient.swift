@@ -369,7 +369,7 @@ enum PcdnClient {
         req.httpBody = Data(pkt)
         req.setValue(P2SP_UA, forHTTPHeaderField: "User-Agent")
         let (code, data, _) = httpSend(req)
-        guard code == 200 else { throw IOException("seed HTTP \(code)") }
+        guard code == 200 else { throw IOException("seed HTTP \(code) \(PcdnClient.lastHttpErr)") }
         guard let plain = seedDecode([UInt8](data)) else { throw IOException("seed 解密失败") }
         var peers: [PcdnPeer] = []
         for f in try pbParse(plain) {
@@ -428,31 +428,37 @@ enum PcdnClient {
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.setValue(host, forHTTPHeaderField: "Host")
         let (code, data, hdrs) = httpSend(req)
-        guard code == 200 else { throw IOException("tpdata HTTP \(code)") }
+        guard code == 200 else { throw IOException("tpdata HTTP \(code) \(PcdnClient.lastHttpErr)") }
         var crcOk = data.count == size
         if let cs = hdrs["content-crc"], let cv = UInt32(cs) { crcOk = crc32(data) == cv }
         let kv = hdrs["keyversion"].flatMap { Int64($0) } ?? 0
         return BlockR(data: data, crcOk: crcOk, keyversion: kv)
     }
 
+    /// 最近一次 httpSend 的底层错误（诊断：NSURLError 描述，空=无）
+    static var lastHttpErr = ""
+
     private static func httpSend(_ req: URLRequest) -> (Int, Data, [String: String]) {
         let sem = DispatchSemaphore(value: 0)
         var code = -1
         var out = Data()
         var hdrs: [String: String] = [:]
-        let task = URLSession.shared.dataTask(with: req) { d, resp, _ in
+        lastHttpErr = ""
+        let task = URLSession.shared.dataTask(with: req) { d, resp, e in
             if let h = resp as? HTTPURLResponse {
                 code = h.statusCode
                 for (k, v) in h.allHeaderFields {
                     if let ks = k as? String, let vs = v as? String { hdrs[ks.lowercased()] = vs }
                 }
+            } else if let e = e as NSError? {
+                PcdnClient.lastHttpErr = "err \(e.domain) \(e.code) \(e.localizedDescription)"
             }
             if let d = d { out = d }
             sem.signal()
         }
         activeLock.lock(); activeTasks.append(task); activeLock.unlock()
         task.resume()
-        _ = sem.wait(timeout: .now() + 20)
+        if sem.wait(timeout: .now() + 20) == .timedOut { PcdnClient.lastHttpErr = "sem timeout 20s" }
         activeLock.lock(); activeTasks.removeAll { $0 === task }; activeLock.unlock()
         return (code, out, hdrs)
     }
