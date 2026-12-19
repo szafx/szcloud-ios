@@ -311,6 +311,19 @@ final class TaskManager: ObservableObject {
     struct CanceledError: Error {}
     struct PausedError: Error {}
 
+    /// PCDN 诊断日志（Documents/pcdn_diag.log，一行一条）
+    private func pcdnDiag(_ s: String) {
+        let url = downloadDir().appendingPathComponent("pcdn_diag.log")
+        let line = "\(Int(Date().timeIntervalSince1970)) \(s)\n"
+        if let h = try? FileHandle(forWritingTo: url) {
+            _ = try? h.seekToEnd()
+            try? h.write(contentsOf: Data(line.utf8))
+            try? h.close()
+        } else {
+            try? line.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
     private func is31329(_ e: Error) -> Bool {
         (e as? IOException)?.message.contains("31329") == true
     }
@@ -376,7 +389,8 @@ final class TaskManager: ObservableObject {
             } catch let e as PausedError { throw e
             } catch let e as CanceledError { throw e
             } catch {
-                // PCDN 失败（无节点/拉块全灭）→ 静默降级通用路线
+                // PCDN 失败（无节点/拉块全灭）→ 静默降级通用路线；错误写 Documents/pcdn_diag.log
+                pcdnDiag("fail: " + ((error as? IOException)?.message ?? "\(error)"))
             }
 
             if !done {

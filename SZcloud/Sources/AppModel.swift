@@ -571,7 +571,8 @@ final class AppModel: ObservableObject {
         if BaiduApi.isVideoName(f.name) {
             sheet = .playChoose(f)
         } else {
-            enqueueDownload(f)
+            // 与安卓一致：点行不直接下载 → 进入选择并选中（等同一个圈），底部操作栏点「下载」才下
+            enterSelMode(f)
         }
     }
 

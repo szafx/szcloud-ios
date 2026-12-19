@@ -301,15 +301,17 @@ struct TransferPage: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if showProg {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 1.5).fill(C.progressTrack).frame(height: 3)
-                            RoundedRectangle(cornerRadius: 1.5).fill(Color(hex: 0x2E8FFF))
-                                .frame(width: max(0, geo.size.width * CGFloat(min(1000, t.done * 1000 / max(1, t.size))) / 1000.0), height: 3)
+                    // 不用 GeometryReader 闭包（真机实测：闭包只按首帧(t.done=0)求值、进度不动）——
+                    // 用 overlay + scaleEffect(x:) 画填充，参数是 body 直读值，每 tick 必更新
+                    let frac = max(0.0, min(1.0, Double(t.done) / Double(max(1, t.size))))
+                    RoundedRectangle(cornerRadius: 1.5).fill(C.progressTrack)
+                        .frame(height: 3)
+                        .overlay(alignment: .leading) {
+                            Rectangle().fill(Color(hex: 0x2E8FFF))
+                                .scaleEffect(x: CGFloat(frac), y: 1, anchor: .leading)
                         }
-                    }
-                    .frame(height: 3)
-                    .padding(.top, 7)
+                        .clipShape(RoundedRectangle(cornerRadius: 1.5))
+                        .padding(.top, 7)
                 }
                 if running || paused {
                     HStack(spacing: 6) {
@@ -399,24 +401,14 @@ struct TransferPage: View {
     }
 
     private func openTaskAny(_ t: BFTask) {
-        if t.status != BFTask.DONE { return }
-        let sn = t.saveName.isEmpty ? t.name : t.saveName
-        let f = TaskManager.shared.downloadDir().appendingPathComponent(sn)
-        if !FileManager.default.fileExists(atPath: f.path) {
-            askRedownload(t, sn)
+        if t.status != BFTask.DONE {
+            // 行本体点击 = 右侧圆钮同款：下载中→暂停 / 已暂停→继续 / 失败→重试
+            toggleTask(t)
             return
         }
-        if t.archiveKind != nil {
-            if ExtractManager.shared.isBusy {
-                M.showToast("已有解压任务在进行中")
-                return
-            }
-            _ = ExtractManager.shared.start(f)
-        } else if BaiduApi.isVideoName(sn) {
-            M.playLocalFile(f)
-        } else {
-            ShareSheet.present([f])
-        }
+        // 已完成 → 跳到「本地」下载目录（在本地页点文件名才解压/播放）
+        M.localCur = TaskManager.shared.downloadDir()
+        M.switchTab(2)
     }
 
     private func askRedownload(_ t: BFTask, _ name: String) {
