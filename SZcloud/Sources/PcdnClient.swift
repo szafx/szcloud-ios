@@ -419,11 +419,23 @@ enum PcdnClient {
 
     struct BlockR { let data: Data; let crcOk: Bool; let keyversion: Int64 }
 
+    /// 双栈回退：默认 host（有 v6 用 v6）；v6 失败且该 peer 有 IPv4（publicIp）→ 换 v4 重试。
+    /// 实测纯 IPv4 直连 peer 可用率 ~89%（ip_type=3 26/28、ip_type=1 6/8）→ 无 IPv6 环境 PCDN 也能跑。
     static func fetchBlock(_ p: PcdnPeer, fgidHex: String, offset: Int64, total: Int64, uk: Int64) throws -> BlockR {
+        let port4 = p.publicPort != 0 ? p.publicPort : p.tcpPort
+        let hasV4 = !p.publicIp.isEmpty && port4 > 0
+        do {
+            return try fetchBlockAt(p.host, p.port(), fgidHex: fgidHex, offset: offset, total: total, uk: uk)
+        } catch {
+            if !hasV4 || p.ipv6 == nil { throw error }
+            return try fetchBlockAt(p.publicIp, port4, fgidHex: fgidHex, offset: offset, total: total, uk: uk)
+        }
+    }
+
+    static func fetchBlockAt(_ host: String, _ port: Int, fgidHex: String, offset: Int64, total: Int64, uk: Int64) throws -> BlockR {
         let size = Int(min(BLOCK, total - offset))
         let body = buildTpdataBody(fgidHex: fgidHex, offset: offset, uk: uk, size: size)
-        let host = p.host
-        let urlStr = host.contains(":") ? "http://[\(host)]:\(p.port())/pop/tpdata" : "http://\(host):\(p.port())/pop/tpdata"
+        let urlStr = host.contains(":") ? "http://[\(host)]:\(port)/pop/tpdata" : "http://\(host):\(port)/pop/tpdata"
         guard let url = URL(string: urlStr) else { throw IOException("pcdn peer URL 非法") }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
