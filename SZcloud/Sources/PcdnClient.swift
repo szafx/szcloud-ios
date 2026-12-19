@@ -52,10 +52,28 @@ enum PcdnClient {
 
         func estCdn() -> Double { cdn > 0 ? cdn : cdnPrior }
 
-        func preferCdn(_ ch: Int) -> Bool {
+        // —— 离线训练权重（_会话\train_sched_model.py → sched_model.json「blk」，安卓同款）——
+        // log(单连接速度 MB/s) = v·φ, φ=[bias, cov, log1p_cov, chunk, est_pcdn, est_cdn, pos]
+        static let ML_MU: [Double] = [1.0, 7.007036, 1.841767, 3.361228, 1.886131, 0.896834, 0.487307]
+        static let ML_SD: [Double] = [1.0, 6.002952, 0.679807, 2.301111, 1.863718, 0.899039, 0.292517]
+        static let ML_V: [Double] = [0.262140, -0.021918, -0.042556, -0.073028, 0.574060, -0.018662, 0.097873]
+
+        /// 训练模型预测：该块 PCDN 单连接速度（B/s）。特征全为决策时可得量。
+        func mlSpeed(_ ch: Int, _ cov: Int, _ pos: Double) -> Double {
+            let x: [Double] = [1.0, Double(cov), log1p(Double(max(0, cov))), Double(ch),
+                               estPcdn(ch) / 1e6, estCdn() / 1e6, pos]
+            var z = 0.0
+            for j in 0..<x.count {
+                let xn = (j == 0) ? 1.0 : (x[j] - SchedModel.ML_MU[j]) / SchedModel.ML_SD[j]
+                z += SchedModel.ML_V[j] * xn
+            }
+            return exp(z) * 1e6
+        }
+
+        func preferCdn(_ ch: Int, _ cov: Int, _ pos: Double) -> Bool {
             let ec = estCdn()
             if ec <= 0 { return false }
-            return estPcdn(ch) < ec * 0.25
+            return mlSpeed(ch, cov, pos) < ec * 0.25
         }
 
         func notePcdn(_ ch: Int, _ bps: Double) {
@@ -71,10 +89,11 @@ enum PcdnClient {
         func noteCsl(_ csl: String) {
             if csl.isEmpty { return }
             cdnCsl = csl
-            if csl == "0" { cdnPrior = 5e6 }
-            else if csl.hasPrefix("100") { cdnPrior = 1e6 }
+            // 先验按 1.2.12 遥测实测（8 并发下每请求）：csl=0 p50≈1.3-1.5MB/s；1001 gap≈0.2-0.5MB/s（1.2.13 修正）
+            if csl == "0" { cdnPrior = 1.5e6 }
+            else if csl.hasPrefix("100") { cdnPrior = 0.6e6 }
             else if csl == "80" { cdnPrior = 90e3 }
-            else { cdnPrior = 1e6 }
+            else { cdnPrior = 0.6e6 }
         }
     }
 
@@ -529,8 +548,24 @@ enum PcdnClient {
         return link
     }
 
-    /// 区间级 CDN 补齐：官方直链（locatedownload，csl=0 或 origin=player csl=1001；视频走 dlna）Range 取 1MiB 明文块。
+    /// 区间级 CDN 补齐（带一次重试：403/timeout 时作废缓存直链 → 重 resolve 再试；1.2.13）。
     static func cdnFillBlock(t: BFTask, blockStart: Int64, size: Int, model: SchedModel) throws -> Data {
+        var last: Error? = nil
+        for attempt in 0..<2 {
+            do { return try cdnFillBlockOnce(t: t, blockStart: blockStart, size: size, model: model) }
+            catch {
+                last = error
+                model.cdnLink = ""
+                BaiduSign.invalidateDlinkCache()
+                if attempt == 0 { Thread.sleep(forTimeInterval: 0.3) }
+            }
+        }
+        let e: Error = last ?? IOException("cdn 补齐失败")
+        throw e
+    }
+
+    /// 单次：官方直链（locatedownload，csl=0 或 origin=player csl=1001；视频走 dlna）Range 取 1MiB 明文块。
+    static func cdnFillBlockOnce(t: BFTask, blockStart: Int64, size: Int, model: SchedModel) throws -> Data {
         let glink = try ensureCdnLink(t: t, model: model)
         guard !glink.isEmpty, let url = URL(string: glink) else { throw IOException("cdn 补齐: 直链非法") }
         var req = URLRequest(url: url)
@@ -694,7 +729,16 @@ enum PcdnClient {
     /// pause/cancel 抛 PausedError/CanceledError（TaskManager.abortActiveStreamer → cancelAll 打断在途请求）。
     static func stream(t: BFTask, fh: FileHandle, offset: Int64, total: Int64, fgidHex: String) throws {
         let uk = try getUk()
-        let firstPeers = try queryPeers(fgidHex: fgidHex, fileSize: total, uk: uk)
+        var firstPeersOpt: [PcdnPeer]? = nil
+        var qerr: Error? = nil
+        for qi in 0..<2 {                                   // seed 偶发超时/抖动 → 重试一次（1.2.13）
+            do { firstPeersOpt = try queryPeers(fgidHex: fgidHex, fileSize: total, uk: uk); break }
+            catch { qerr = error; if qi == 0 { Thread.sleep(forTimeInterval: 0.4) } }
+        }
+        guard let firstPeers = firstPeersOpt else {
+            let e: Error = qerr ?? IOException("pcdn 无可用节点")
+            throw e
+        }
         if firstPeers.isEmpty { throw IOException("pcdn 无可用节点") }
         let keys = try encryptKeys(t.path)
 
@@ -732,7 +776,8 @@ enum PcdnClient {
                     let cov = PcdnClient.coverCount(shared.peers, b)
                     let ch = PcdnClient.chunkOf(b, total)
                     let probe = (b & 31) == 0
-                    let skipPcdn = cov == 0 || (!probe && shared.model.preferCdn(ch))
+                    let posFrac = Double(b) / Double(max(1, (total + PcdnClient.BLOCK - 1) / PcdnClient.BLOCK))
+                    let skipPcdn = cov == 0 || (!probe && shared.model.preferCdn(ch, cov, posFrac))
                     let budgetMs = max(2500.0, min(12000.0, Double(PcdnClient.BLOCK) * 2500.0 / max(shared.model.estPcdn(ch), 64000.0)))
                     shared.lock.unlock()
                     let deadline = Date().timeIntervalSince1970 + budgetMs / 1000.0
