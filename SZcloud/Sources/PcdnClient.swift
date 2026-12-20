@@ -141,12 +141,18 @@ enum PcdnClient {
 
     /// 在途 URLSession task 表（pause/cancel 时全量 cancel，毫秒级打断阻塞等待）
     private static let activeLock = NSLock()
-    private static var activeTasks: [URLSessionDataTask] = []
+    private static var activeTasks: [(task: URLSessionDataTask, owner: BFTask?)] = []
 
-    static func cancelAll() {
+    static func cancelAll(_ owner: BFTask? = nil) {
         activeLock.lock()
-        let ts = activeTasks
-        activeTasks.removeAll()
+        var ts: [URLSessionDataTask] = []
+        if let o = owner {
+            ts = activeTasks.filter { $0.owner === o }.map { $0.task }
+            activeTasks.removeAll { $0.owner === o }
+        } else {
+            ts = activeTasks.map { $0.task }
+            activeTasks.removeAll()
+        }
         activeLock.unlock()
         for x in ts { x.cancel() }
     }
@@ -595,18 +601,18 @@ enum PcdnClient {
 
     /// 双栈回退：默认 host（有 v6 用 v6）；v6 失败且该 peer 有 IPv4（publicIp）→ 换 v4 重试。
     /// 实测纯 IPv4 直连 peer 可用率 ~89%（ip_type=3 26/28、ip_type=1 6/8）→ 无 IPv6 环境 PCDN 也能跑。
-    static func fetchBlock(_ p: PcdnPeer, fgidHex: String, offset: Int64, total: Int64, uk: Int64) throws -> BlockR {
+    static func fetchBlock(_ p: PcdnPeer, fgidHex: String, offset: Int64, total: Int64, uk: Int64, owner: BFTask? = nil) throws -> BlockR {
         let port4 = p.publicPort != 0 ? p.publicPort : p.tcpPort
         let hasV4 = !p.publicIp.isEmpty && port4 > 0
         do {
-            return try fetchBlockAt(p.host, p.port(), fgidHex: fgidHex, offset: offset, total: total, uk: uk)
+            return try fetchBlockAt(p.host, p.port(), fgidHex: fgidHex, offset: offset, total: total, uk: uk, owner: owner)
         } catch {
             if !hasV4 || p.ipv6 == nil { throw error }
-            return try fetchBlockAt(p.publicIp, port4, fgidHex: fgidHex, offset: offset, total: total, uk: uk)
+            return try fetchBlockAt(p.publicIp, port4, fgidHex: fgidHex, offset: offset, total: total, uk: uk, owner: owner)
         }
     }
 
-    static func fetchBlockAt(_ host: String, _ port: Int, fgidHex: String, offset: Int64, total: Int64, uk: Int64) throws -> BlockR {
+    static func fetchBlockAt(_ host: String, _ port: Int, fgidHex: String, offset: Int64, total: Int64, uk: Int64, owner: BFTask? = nil) throws -> BlockR {
         let size = Int(min(BLOCK, total - offset))
         let body = buildTpdataBody(fgidHex: fgidHex, offset: offset, uk: uk, size: size)
         let urlStr = host.contains(":") ? "http://[\(host)]:\(port)/pop/tpdata" : "http://\(host):\(port)/pop/tpdata"
@@ -621,7 +627,7 @@ enum PcdnClient {
         req.setValue("", forHTTPHeaderField: "User-Agent")
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.setValue(host, forHTTPHeaderField: "Host")
-        let (code, data, hdrs) = httpSend(req)
+        let (code, data, hdrs) = httpSend(req, owner: owner)
         guard code == 200 else { throw IOException("tpdata HTTP \(code) \(PcdnClient.lastHttpErr)") }
         var crcOk = data.count == size
         if let cs = hdrs["content-crc"], let cv = UInt32(cs) { crcOk = crc32(data) == cv }
@@ -645,7 +651,7 @@ enum PcdnClient {
         var res: BlockR? = nil
         var err: Error? = nil
         DispatchQueue.global(qos: .utility).async {
-            do { res = try fetchBlock(p, fgidHex: fgidHex, offset: offset, total: total, uk: uk) }
+            do { res = try fetchBlock(p, fgidHex: fgidHex, offset: offset, total: total, uk: uk, owner: t) }
             catch { err = error }
             sem.signal()
         }
@@ -698,7 +704,7 @@ enum PcdnClient {
         return URLSession(configuration: cfg)
     }()
 
-    private static func httpSend(_ req: URLRequest) -> (Int, Data, [String: String]) {
+    private static func httpSend(_ req: URLRequest, owner: BFTask? = nil) -> (Int, Data, [String: String]) {
         let sem = DispatchSemaphore(value: 0)
         var code = -1
         var out = Data()
@@ -716,13 +722,13 @@ enum PcdnClient {
             if let d = d { out = d }
             sem.signal()
         }
-        activeLock.lock(); activeTasks.append(task); activeLock.unlock()
+        activeLock.lock(); activeTasks.append((task, owner)); activeLock.unlock()
         task.resume()
         if sem.wait(timeout: .now() + 8) == .timedOut {
             task.cancel()   // 主动看门狗：8s 拉不完 1MiB（<128KiB/s）→ 掐断换节点（1.2.14: 12→8）
             PcdnClient.lastHttpErr = "sem timeout 8s"
         }
-        activeLock.lock(); activeTasks.removeAll { $0 === task }; activeLock.unlock()
+        activeLock.lock(); activeTasks.removeAll { $0.task === task }; activeLock.unlock()
         return (code, out, hdrs)
     }
 
@@ -895,7 +901,7 @@ enum PcdnClient {
                                     }
                                     br = ho.br!
                                 } else {
-                                    br = try fetchBlock(p, fgidHex: fgidHex, offset: blockStart, total: total, uk: uk)
+                                    br = try fetchBlock(p, fgidHex: fgidHex, offset: blockStart, total: total, uk: uk, owner: t)
                                 }
                                 let fel = max(0.001, Date().timeIntervalSince1970 - tb)
                                 let bps = Double(br.data.count) / fel
@@ -991,7 +997,7 @@ enum PcdnClient {
         while group.wait(timeout: .now() + 0.1) == .timedOut {
             if t.cancelRequested { shared.setFailure(TaskManager.CanceledError()) }
             if t.pauseRequested { shared.setFailure(TaskManager.PausedError()) }
-            if shared.getFailure() != nil { cancelAll() }
+            if shared.getFailure() != nil { cancelAll(t) }
             let now = Date().timeIntervalSince1970
             if now - lastT >= 0.5 {
                 shared.lock.lock(); let cur = offset + shared.written; shared.lock.unlock()

@@ -84,7 +84,9 @@ final class TaskManager: ObservableObject {
     private let app = "bdfast"
     private var queue: [BFTask] = []
     private var all: [BFTask] = []
-    private var current: BFTask? = nil
+    // 1.2.22: 多任务并行（慢任务让路）→ 运行中任务集合
+    private var running: [BFTask] = []
+    private var helperActive = false
     private let cond = NSCondition()
     private var workerStarted = false
     private var cooldownUntil: Int64 = 0
@@ -96,32 +98,66 @@ final class TaskManager: ObservableObject {
     private var notifAsked = false
     // 在途 HTTPStreamer：暂停/取消时从 UI 线程直接 abort → 不等当前 4MB 块流完，暂停毫秒级生效
     private let streamerLock = NSLock()
-    private var activeStreamer: HTTPStreamer? = nil
 
-    private func setActiveStreamer(_ s: HTTPStreamer?) {
-        streamerLock.lock(); activeStreamer = s; streamerLock.unlock()
+    private func setActiveStreamer(_ t: BFTask, _ s: HTTPStreamer?) {
+        streamerLock.lock()
+        if let s = s { streamerByTask[ObjectIdentifier(t)] = s } else { streamerByTask.removeValue(forKey: ObjectIdentifier(t)) }
+        streamerLock.unlock()
     }
 
-    private var parStreamers: [HTTPStreamer] = []   // 并行分块（1.2.15）在途 streamer 集合
+    private var streamerByTask: [ObjectIdentifier: HTTPStreamer] = [:]   // 1.2.22: 按任务
+    private var parStreamersByTask: [ObjectIdentifier: [HTTPStreamer]] = [:]   // 并行分块（1.2.15，按任务）
 
-    private func addParStreamer(_ s: HTTPStreamer) {
-        streamerLock.lock(); parStreamers.append(s); streamerLock.unlock()
+    private func addParStreamer(_ t: BFTask, _ s: HTTPStreamer) {
+        streamerLock.lock()
+        parStreamersByTask[ObjectIdentifier(t), default: []].append(s)
+        streamerLock.unlock()
     }
 
-    private func removeParStreamer(_ s: HTTPStreamer) {
-        streamerLock.lock(); parStreamers.removeAll { $0 === s }; streamerLock.unlock()
+    private func removeParStreamer(_ t: BFTask, _ s: HTTPStreamer) {
+        streamerLock.lock()
+        let k = ObjectIdentifier(t)
+        parStreamersByTask[k] = (parStreamersByTask[k] ?? []).filter { $0 !== s }
+        streamerLock.unlock()
     }
 
-    private func abortParStreamers() {
-        streamerLock.lock(); let ss = parStreamers; streamerLock.unlock()
+    private func abortParStreamers(_ t: BFTask) {
+        streamerLock.lock(); let ss = parStreamersByTask[ObjectIdentifier(t)] ?? []; streamerLock.unlock()
         for x in ss { x.abort() }
     }
 
-    private func abortActiveStreamer() {
-        streamerLock.lock(); let s = activeStreamer; streamerLock.unlock()
+    /** 打断某个任务的在途请求（仅该任务） */
+    private func abortTask(_ t: BFTask) {
+        streamerLock.lock(); let s = streamerByTask[ObjectIdentifier(t)]; streamerLock.unlock()
         s?.abort()
-        abortParStreamers()      // 并行分块（1.2.15）的在途请求
-        PcdnClient.cancelAll()   // PCDN 并行 worker 的在途 URLSession task 也掐断
+        abortParStreamers(t)     // 并行分块（1.2.15）的在途请求
+        PcdnClient.cancelAll(t)  // PCDN 并行 worker 的在途 URLSession task（按任务）
+    }
+
+    /// 1.2.22 慢任务让路：任务进慢速链（csl≠0 通用路线 / 普通通道）→ 从队列挑一个「非慢候选」并行跑。
+    /// 非慢候选 = 小文件（size < ~300MB，locatedownload 对这类一般给 csl=0 快链）。最多 1 个 helper。
+    private func scheduleHelper() {
+        cond.lock()
+        if helperActive { cond.unlock(); return }
+        let FAST_MAX: Int64 = 300 * 1024 * 1024
+        var idx = -1
+        for (i, q) in queue.enumerated() {
+            if q.size > 0 && q.size < FAST_MAX && !q.pauseRequested && !q.cancelRequested { idx = i; break }
+        }
+        var cand: BFTask? = nil
+        if idx >= 0 {
+            cand = queue.remove(at: idx)
+            cand?.queued = false
+            helperActive = true
+        }
+        cond.unlock()
+        guard let c = cand else { return }
+        let th = Thread { [weak self] in
+            defer { self?.helperActive = false }
+            self?.runTask(c)
+        }
+        th.name = "bd-dl-helper"
+        th.start()
     }
 
     private init() {
@@ -133,8 +169,8 @@ final class TaskManager: ObservableObject {
 
     func bump() { DispatchQueue.main.async { self.rev &+= 1 } }
     func list() -> [BFTask] { all }
-    func currentTask() -> BFTask? { current }
-    func isBusy() -> Bool { cond.lock(); defer { cond.unlock() }; return current != nil || !queue.isEmpty }
+    func currentTask() -> BFTask? { running.first }
+    func isBusy() -> Bool { cond.lock(); defer { cond.unlock() }; return !running.isEmpty || !queue.isEmpty }
 
     private func startWorker() {
         guard !workerStarted else { return }
@@ -189,7 +225,7 @@ final class TaskManager: ObservableObject {
             persist()
         } else if BFTask.DOWNLOADING == t.status || BFTask.PREPARING == t.status {
             t.pauseRequested = true
-            abortActiveStreamer()   // 立刻掐断在途请求（否则要等当前 4MB 块流完才暂停）
+            if running.contains(where: { $0 === t }) { abortTask(t) }   // 立刻掐断该任务在途请求
         }
     }
 
@@ -208,10 +244,12 @@ final class TaskManager: ObservableObject {
     func boostRefresh() {
         BaiduSign.invalidateDlinkCache()
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, let c = self.current else { return }
-            if c.status == BFTask.DOWNLOADING || c.status == BFTask.PREPARING {
-                self.pause(c)
-                self.resumeWhenPaused(c, tries: 16)
+            guard let self = self else { return }
+            for c in self.running {
+                if c.status == BFTask.DOWNLOADING || c.status == BFTask.PREPARING {
+                    self.pause(c)
+                    self.resumeWhenPaused(c, tries: 16)
+                }
             }
         }
     }
@@ -254,8 +292,8 @@ final class TaskManager: ObservableObject {
             t.status = BFTask.CANCELED
             persist()
             bump()
-        } else {
-            abortActiveStreamer()
+        } else if running.contains(where: { $0 === t }) {
+            abortTask(t)
         }
     }
 
@@ -362,9 +400,9 @@ final class TaskManager: ObservableObject {
 
     private func runTask(_ t: BFTask) {
         if t.removed { return }
-        current = t
+        running.append(t)
         defer {
-            current = nil
+            running.removeAll { $0 === t }
             endBgGrace()
         }
         beginBgGrace()
@@ -461,6 +499,8 @@ final class TaskManager: ObservableObject {
                         if g.contains("csl=80") { t.note = "大文件被百度限速 · 用券可提速" }
                         persist()
                         bump()
+                        t.slowRoute = true     // 1.2.22: 慢速链 → 让路调度（拉队列里的快任务并行）
+                        scheduleHelper()
                         do {
                             try download(t, dlink: g, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
                             done = true
@@ -474,6 +514,8 @@ final class TaskManager: ObservableObject {
                     t.route = TaskManager.ROUTE_PLAIN
                     t.note = "快通道失败 → 普通通道（慢）"
                     persist()
+                    t.slowRoute = true     // 1.2.22: 普通通道也是慢速链 → 让路调度
+                    scheduleHelper()
                     let links = try BaiduApi.fileMetasDlink(t.fsId)
                     // 1.2.18: filemetas dlink 只认 ≤4MB 有界 Range（开区间 Range → 403 hitcode:104）→ 4MB 串行分块
                     do {
@@ -517,7 +559,7 @@ final class TaskManager: ObservableObject {
                 t.error = msg
             }
         }
-        current = nil
+        running.removeAll { $0 === t }
         persist()
         bump()
         if BFTask.DONE == t.status && !t.removed { notifyDone(t) }
@@ -790,8 +832,8 @@ final class TaskManager: ObservableObject {
         var resetDone = false
 
         let streamer = HTTPStreamer()
-        setActiveStreamer(streamer)
-        defer { setActiveStreamer(nil) }
+        setActiveStreamer(t, streamer)
+        defer { setActiveStreamer(t, nil) }
         let code: Int
         do {
         code = try streamer.run(req) { data in
@@ -848,8 +890,8 @@ final class TaskManager: ObservableObject {
         var paceStart = lastT
         var paceBytes = pos
         let streamer = HTTPStreamer()          // 整轮分块共用一个 session（keep-alive 复用连接）
-        setActiveStreamer(streamer)
-        defer { setActiveStreamer(nil); streamer.finish() }
+        setActiveStreamer(t, streamer)
+        defer { setActiveStreamer(t, nil); streamer.finish() }
         while pos < total {
             if t.cancelRequested { throw CanceledError() }
             if t.pauseRequested { throw PausedError() }
@@ -945,8 +987,8 @@ final class TaskManager: ObservableObject {
             DispatchQueue.global(qos: .utility).async {
                 defer { group.leave() }
                 let streamer = HTTPStreamer()
-                self.addParStreamer(streamer)
-                defer { self.removeParStreamer(streamer); streamer.finish() }
+                self.addParStreamer(t, streamer)
+                defer { self.removeParStreamer(t, streamer); streamer.finish() }
                 while true {
                     lock.lock()
                     let failedNow = failure != nil
@@ -1026,7 +1068,7 @@ final class TaskManager: ObservableObject {
             if t.cancelRequested { lock.lock(); if failure == nil { failure = CanceledError() }; lock.unlock() }
             if t.pauseRequested { lock.lock(); if failure == nil { failure = PausedError() }; lock.unlock() }
             lock.lock(); let bad = failure != nil; lock.unlock()
-            if bad { abortParStreamers() }
+            if bad { abortParStreamers(t) }
             let now = Date().timeIntervalSince1970
             if now - lastT >= 0.5 {
                 lock.lock(); let cur = off + written + live; lock.unlock()
