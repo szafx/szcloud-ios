@@ -995,6 +995,8 @@ final class AppModel: ObservableObject {
     @Published var sharePrompt = false
     @Published var sharePromptLink: String = ""
     @Published var sharePromptPwd: String = ""
+    @Published var shareUserName: String = ""
+    @Published var shareAvatar: String = ""
     private var shareCtx: (surlNo1: String, shareid: String, uk: String, randsk: String)? = nil
     private var lastShareClip: String = ""
 
@@ -1065,10 +1067,13 @@ final class AppModel: ObservableObject {
                     randsk = try BaiduApi.shareVerify(surlNo1, pwd)
                 }
                 let files = try BaiduApi.shareList(surlNo1, randsk, "")
+                let (uname, avatar) = BaiduApi.shareUserInfo(uk)
                 DispatchQueue.main.async {
                     self.shareCtx = (surlNo1, shareid, uk, randsk)
                     self.shareTitleDir = ""
                     self.shareFiles = files
+                    self.shareUserName = uname
+                    self.shareAvatar = avatar
                     self.shareVisible = true
                 }
             } catch {
@@ -1106,8 +1111,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 转存到 /来自分享（只进网盘不自动下载）→ 跳网盘页显示 /来自分享
-    func shareTransferAndDownload() {
+    /// 转存到 /来自分享。alsoDownload=false → 只保存（官方「保存」）；true → 转存后加入下载队列（官方「下载」）
+    func shareTransferAndDownload(alsoDownload: Bool = false) {
         guard let ctx = shareCtx else { return }
         let picked = Array(sharePicked.values)
         if picked.isEmpty { return }
@@ -1118,14 +1123,39 @@ final class AppModel: ObservableObject {
                 BaiduApi.ensureDir("/来自分享")
                 let decoded = ctx.randsk.removingPercentEncoding ?? ctx.randsk
                 let extra = try BaiduApi.shareTransfer(ctx.shareid, ctx.uk, decoded, ids, "/来自分享")
-                let fadded = extra.count
-                DispatchQueue.main.async {
-                    self.shareBusy = false
-                    self.shareVisible = false
-                    self.sharePicked = [:]
-                    self.showToast("已保存 \(fadded) 项到「/来自分享」")
-                    self.loadDir("/来自分享")
-                    self.switchTab(0)
+                if alsoDownload {
+                    var byId: [Int64: BaiduApi.ShareFile] = [:]
+                    for f in picked { byId[f.fsId] = f }
+                    var added = 0
+                    let tm = TaskManager.shared
+                    for o in extra {
+                        let to = (o["to"] as? String) ?? ""
+                        let toId = (o["to_fs_id"] as? NSNumber)?.int64Value ?? 0
+                        let fromId = (o["from_fs_id"] as? NSNumber)?.int64Value ?? 0
+                        if to.isEmpty || toId == 0 { continue }
+                        let nm = (to as NSString).lastPathComponent
+                        let size = byId[fromId]?.size ?? 0
+                        _ = tm.add(to, nm, size, toId)
+                        added += 1
+                    }
+                    let fadded = added
+                    DispatchQueue.main.async {
+                        self.shareBusy = false
+                        self.shareVisible = false
+                        self.sharePicked = [:]
+                        self.showToast("已转存 \(fadded) 项并加入下载队列")
+                        self.switchTab(1)
+                    }
+                } else {
+                    let fadded = extra.count
+                    DispatchQueue.main.async {
+                        self.shareBusy = false
+                        self.shareVisible = false
+                        self.sharePicked = [:]
+                        self.showToast("已保存 \(fadded) 项到「/来自分享」")
+                        self.loadDir("/来自分享")
+                        self.switchTab(0)
+                    }
                 }
             } catch {
                 DispatchQueue.main.async {

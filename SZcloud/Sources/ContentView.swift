@@ -526,49 +526,83 @@ struct UploadLayer: View {
     }
 }
 
-// MARK: - 分享链接浮层（1.2.21：剪贴板分享 → 列表 → 勾选 → 转存到 /来自分享 并下载）
+// MARK: - 分享链接浮层（1.2.21 官方风）：剪贴板分享 → 「资源分享」页（同官方客户端布局）
 
 struct ShareLayer: View {
     @ObservedObject var M = AppModel.shared
 
     private var pickedCount: Int { M.sharePicked.count }
+    private var allSelected: Bool {
+        !M.shareFiles.isEmpty && M.shareFiles.allSatisfy { M.sharePicked[$0.fsId] != nil }
+    }
+
+    private static let dateFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
 
     var body: some View {
         if M.shareVisible {
             ZStack {
                 Color.white.ignoresSafeArea()
                 VStack(spacing: 0) {
-                    HStack(spacing: 0) {
-                        Text(M.shareTitleDir.isEmpty ? "✕" : "‹ 返回")
-                            .font(.system(size: 15))
-                            .foregroundColor(C.link)
-                            .padding(8)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                if M.shareTitleDir.isEmpty { M.shareVisible = false; return }
-                                var d = M.shareTitleDir
-                                if let i = d.lastIndex(of: "/"), i != d.startIndex {
-                                    d = String(d[..<i])
-                                } else { d = "" }
-                                M.shareNavigate(d)
-                            }
-                        Text(M.shareTitleDir.isEmpty ? "分享文件" : "分享文件 · " + (M.shareTitleDir as NSString).lastPathComponent)
-                            .font(.system(size: 16, weight: .bold))
+                    // 顶栏：‹ + 居中「资源分享」
+                    ZStack {
+                        Text("资源分享")
+                            .font(.system(size: 17, weight: .bold))
                             .foregroundColor(C.textMain)
-                            .lineLimit(1)
-                            .padding(.leading, 4)
-                        Spacer(minLength: 0)
-                        if M.shareBusy { ProgressView().scaleEffect(0.8) }
+                        HStack {
+                            Text("‹")
+                                .font(.system(size: 28))
+                                .foregroundColor(C.textMain)
+                                .padding(.horizontal, 14)
+                                .frame(height: 44)
+                                .contentShape(Rectangle())
+                                .onTapGesture { shareBack() }
+                            Spacer()
+                        }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.top, 6)
-                    .padding(.bottom, 4)
+                    .frame(height: 44)
+                    // 分享者行
+                    HStack(spacing: 0) {
+                        ZStack {
+                            Circle().fill(Color(hex: 0x2E8FFF)).frame(width: 34, height: 34)
+                            Text(M.shareUserName.isEmpty ? "网" : String(M.shareUserName.prefix(1)).uppercased())
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(.white)
+                        }
+                        Text(M.shareUserName.isEmpty ? "网盘用户" : M.shareUserName)
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(C.textMain)
+                            .padding(.leading, 8)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 2)
+                    .padding(.bottom, 8)
+                    // 信息行
+                    HStack(spacing: 0) {
+                        Text((pickedCount > 0 ? "已选择\(pickedCount)个文件" : "共有\(M.shareFiles.count)个文件") + "  永久有效")
+                            .font(.system(size: 12))
+                            .foregroundColor(C.textSub)
+                        Spacer()
+                        Text(allSelected ? "取消全选" : "全选")
+                            .font(.system(size: 12))
+                            .foregroundColor(C.link)
+                            .padding(.leading, 10)
+                            .contentShape(Rectangle())
+                            .onTapGesture { toggleAll() }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
                     Hairline()
+                    // 列表
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach(Array(M.shareFiles.enumerated()), id: \.offset) { _, f in
                                 shareRow(f)
-                                Hairline().padding(.leading, 40)
                             }
                             if M.shareFiles.isEmpty && !M.shareBusy {
                                 Text("（空文件夹）")
@@ -580,126 +614,156 @@ struct ShareLayer: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     Hairline()
-                    Text(pickedCount == 0 ? "勾选文件后保存到网盘" : "保存到网盘（\(pickedCount) 项）")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(pickedCount == 0 ? C.textSub : .white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(pickedCount == 0 ? C.btnLight : C.link)
-                        .clipShape(RoundedCornerShape(radius: 24, corners: [.topLeft, .bottomLeft, .topRight, .bottomRight]))
+                    // 底部栏：下载 | 转存到：/来自分享 › | 保存
+                    HStack(spacing: 10) {
+                        VStack(spacing: 1) {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundColor(C.textMain)
+                            Text("下载")
+                                .font(.system(size: 10))
+                                .foregroundColor(C.textMain)
+                        }
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
-                        .onTapGesture { if pickedCount > 0 && !M.shareBusy { M.shareTransferAndDownload() } }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .padding(.bottom, 10)
+                        .onTapGesture {
+                            if pickedCount == 0 { M.showToast("先勾选文件"); return }
+                            M.shareTransferAndDownload(alsoDownload: true)
+                        }
+                        Text("转存到： /来自分享 ›")
+                            .font(.system(size: 13))
+                            .foregroundColor(Color(hex: 0x5A6474))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                            .background(C.btnLight)
+                            .clipShape(RoundedCornerShape(radius: 20, corners: [.topLeft, .bottomLeft, .topRight, .bottomRight]))
+                        Text("保存")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 118, height: 42)
+                            .background(C.link)
+                            .clipShape(RoundedCornerShape(radius: 21, corners: [.topLeft, .bottomLeft, .topRight, .bottomRight]))
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if pickedCount == 0 { M.showToast("先勾选文件"); return }
+                                M.shareTransferAndDownload(alsoDownload: false)
+                            }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .padding(.bottom, 8)
                 }
             }
             .transition(.move(edge: .bottom))
+        }
+    }
+
+    private func shareBack() {
+        if M.shareTitleDir.isEmpty { M.shareVisible = false; return }
+        var d = M.shareTitleDir
+        if let i = d.lastIndex(of: "/"), i != d.startIndex { d = String(d[..<i]) } else { d = "" }
+        M.shareNavigate(d)
+    }
+
+    private func toggleAll() {
+        if allSelected { M.sharePicked = [:] }
+        else {
+            var d: [Int64: BaiduApi.ShareFile] = [:]
+            for f in M.shareFiles { d[f.fsId] = f }
+            M.sharePicked = d
         }
     }
 
     private func shareRow(_ f: BaiduApi.ShareFile) -> some View {
         let picked = M.sharePicked[f.fsId] != nil
         return HStack(spacing: 0) {
-            if f.isDir {
-                Text("📁").font(.system(size: 17)).frame(width: 30)
-            } else {
-                Image(systemName: picked ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 17))
-                    .foregroundColor(picked ? C.link : C.textSub)
-                    .frame(width: 30)
-            }
+            Icon(name: FileIcons.listIcon(name: f.name), size: 34)
             VStack(alignment: .leading, spacing: 2) {
                 Text(f.name)
-                    .font(.system(size: 14))
+                    .font(.system(size: 14.5))
                     .foregroundColor(C.textMain)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if !f.isDir {
-                    Text(Fmt.sizeB(f.size))
+                if f.mtime > 0 {
+                    Text(ShareLayer.dateFmt.string(from: Date(timeIntervalSince1970: Double(f.mtime))))
                         .font(.system(size: 11))
-                        .foregroundColor(C.textSub)
+                        .foregroundColor(Color(hex: 0xA9B2C3))
                 }
             }
+            .padding(.leading, 10)
             Spacer(minLength: 0)
-            if f.isDir {
-                Text("›").font(.system(size: 18)).foregroundColor(C.textLight)
+            ZStack {
+                if picked {
+                    Circle().fill(Color(hex: 0x2E8FFF)).frame(width: 22, height: 22)
+                    Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundColor(.white)
+                } else {
+                    Circle().stroke(Color(hex: 0xC8CDD8), lineWidth: 1.5).frame(width: 22, height: 22)
+                }
             }
+            .frame(width: 22, height: 22)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.vertical, 9)
         .contentShape(Rectangle())
         .onTapGesture {
-            if f.isDir {
-                M.shareNavigate(f.path)
-            } else {
-                if M.sharePicked[f.fsId] != nil { M.sharePicked.removeValue(forKey: f.fsId) }
-                else { M.sharePicked[f.fsId] = f }
-            }
+            if picked { M.sharePicked.removeValue(forKey: f.fsId) } else { M.sharePicked[f.fsId] = f }
+        }
+        .onLongPressGesture(minimumDuration: 0.45) {
+            if f.isDir { M.shareNavigate(f.path) }
         }
     }
 }
 
-// MARK: - 「检测到分享链接」底部卡片弹层（1.2.21：同 App 其他弹层风格）
+// MARK: - 「查看复制的分享链接」居中卡片（复刻官方客户端弹窗：圆图标+文案+立即查看）
 
 struct SharePromptLayer: View {
     @ObservedObject var M = AppModel.shared
 
     var body: some View {
         if M.sharePrompt {
-            ZStack(alignment: .bottom) {
-                Color.black.opacity(0.35).ignoresSafeArea()
+            ZStack {
+                Color.black.opacity(0.45).ignoresSafeArea()
                     .onTapGesture { M.sharePrompt = false }
-                VStack(spacing: 0) {
-                    SheetChrome(title: "检测到分享链接", onClose: { M.sharePrompt = false }) {
-                        VStack(spacing: 0) {
-                            Text("pan.baidu.com/s/" + M.sharePromptLink)
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(C.link)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 18)
-                                .padding(.top, 4)
-                            if !M.sharePromptPwd.isEmpty {
-                                Text("提取码 " + M.sharePromptPwd + " · 已自动填入")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(Color(hex: 0x5A6474))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color(hex: 0xF1F3F8))
-                                    .cornerRadius(4)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 18)
-                                    .padding(.top, 8)
-                            }
-                            Text("· 打开分享可查看文件列表（可进子目录）\n· 勾选文件可保存到网盘「/来自分享」")
-                                .font(.system(size: 12.5))
-                                .foregroundColor(Color(hex: 0x8A94A6))
-                                .lineSpacing(3)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 18)
-                                .padding(.top, 10)
-                            HStack(spacing: 12) {
-                                LightButton(title: "取消") { M.sharePrompt = false }
-                                PrimaryButton(title: "打开分享") {
-                                    M.sharePrompt = false
-                                    M.openShare(M.sharePromptLink, M.sharePromptPwd)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.top, 14)
-                            .padding(.bottom, 18)
+                ZStack(alignment: .topTrailing) {
+                    VStack(spacing: 0) {
+                        ZStack {
+                            Circle().fill(Color(hex: 0xEAF3FF)).frame(width: 92, height: 92)
+                            Image(systemName: "link")
+                                .font(.system(size: 36, weight: .semibold))
+                                .foregroundColor(Color(hex: 0x3A7BF0))
                         }
+                        .padding(.top, 44)
+                        Text("查看复制的分享链接")
+                            .font(.system(size: 16.5))
+                            .foregroundColor(C.textMain)
+                            .padding(.top, 16)
+                        Text("立即查看")
+                            .font(.system(size: 15.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background(C.link)
+                            .clipShape(RoundedCornerShape(radius: 23, corners: [.topLeft, .bottomLeft, .topRight, .bottomRight]))
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                M.sharePrompt = false
+                                M.openShare(M.sharePromptLink, M.sharePromptPwd)
+                            }
+                            .padding(.horizontal, 36)
+                            .padding(.top, 18)
+                            .padding(.bottom, 22)
                     }
+                    .frame(width: 300)
+                    .background(RoundedRectangle(cornerRadius: 16).fill(Color.white))
+                    Text("✕")
+                        .font(.system(size: 14))
+                        .foregroundColor(Color(hex: 0xB0B6C3))
+                        .padding(12)
+                        .contentShape(Rectangle())
+                        .onTapGesture { M.sharePrompt = false }
                 }
-                .background(
-                    RoundedCornerShape(radius: 16, corners: [.topLeft, .topRight])
-                        .fill(Color.white)
-                        .ignoresSafeArea(edges: .bottom)
-                )
             }
-            .transition(.move(edge: .bottom))
         }
     }
 }

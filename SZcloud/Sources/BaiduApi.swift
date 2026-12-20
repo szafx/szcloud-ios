@@ -647,6 +647,7 @@ enum BaiduApi {
         let isDir: Bool
         let fsId: Int64
         let path: String
+        let mtime: Int64
     }
 
     /// shorturlinfo：surl（带前导1）→ (shareid, uk, errno)；errno -9 = 需要提取码
@@ -693,7 +694,8 @@ enum BaiduApi {
             for it in arr {
                 guard let o = jdict(it) else { continue }
                 out.append(ShareFile(name: s(o, "server_filename"), size: l(o, "size", 0),
-                                     isDir: s(o, "isdir") == "1", fsId: l(o, "fs_id", 0), path: s(o, "path")))
+                                     isDir: s(o, "isdir") == "1", fsId: l(o, "fs_id", 0), path: s(o, "path"),
+                                     mtime: l(o, "server_mtime", 0)))
             }
         }
         return out
@@ -715,6 +717,19 @@ enum BaiduApi {
         }
         guard let extra = jdict(j["extra"]), let arr = jarr(extra["list"]) else { return [] }
         return arr.compactMap { jdict($0) }
+    }
+
+    /// 分享者信息（pcloud/user/getinfo）→ (uname, avatar_url)
+    static func shareUserInfo(_ uk: String) -> (String, String) {
+        do {
+            apiThrottle()
+            let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
+            let u = "https://pan.baidu.com/pcloud/user/getinfo?query_uk=\(uk)&bdstoken=" + BaiduSign.md5Hex(bduss)
+                + "&channel=chunlei&clienttype=0&web=1&app_id=250528"
+            let r = try http("GET", u, ua: UA_WEB, referer: "https://pan.baidu.com/", timeout: 20)
+            if let j = jdict(r.body), let ui = jdict(j["user_info"]) { return (s(ui, "uname"), s(ui, "avatar_url")) }
+        } catch { }
+        return ("", "")
     }
 
     /// 建目录（幂等：已存在等错误忽略）
