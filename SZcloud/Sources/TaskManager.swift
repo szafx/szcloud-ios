@@ -153,8 +153,9 @@ final class TaskManager: ObservableObject {
         cond.unlock()
         guard let c = cand else { return }
         let th = Thread { [weak self] in
-            defer { self?.helperActive = false }
             self?.runTask(c)
+            self?.helperActive = false
+            self?.scheduleHelper()   // 1.2.22: 慢任务还在 → 继续放行下一个快候选
         }
         th.name = "bd-dl-helper"
         th.start()
@@ -210,11 +211,13 @@ final class TaskManager: ObservableObject {
 
     private func enqueue(_ t: BFTask) {
         cond.lock()
-        defer { cond.unlock() }
-        if t.queued { return }
+        if t.queued { cond.unlock(); return }
         t.queued = true
         queue.append(t)
         cond.signal()
+        let kick = running.contains(where: { $0.slowRoute })
+        cond.unlock()
+        if kick { scheduleHelper() }   // 1.2.22: 有慢任务在跑 → 新入队的快候选直接并行拉起
     }
 
     func pause(_ t: BFTask) {
