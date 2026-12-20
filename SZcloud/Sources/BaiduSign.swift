@@ -173,7 +173,7 @@ enum BaiduSign {
         q["use"] = "1"
         if !vip.isEmpty { q["vip"] = vip }
 
-        BaiduApi.apiThrottle()
+        BaiduApi.apiThrottleLight()
         let r = try BaiduApi.http("GET", "https://d.pcs.baidu.com/rest/2.0/pcs/file?" + sortedForm(q), ua: appUa())
         guard let j = BaiduApi.jdict(r.body) else { throw IOException("locatedownload 响应异常 (HTTP \(r.code))") }
         let ec = BaiduApi.i(j, "errno", BaiduApi.i(j, "error_code", 0))
@@ -188,7 +188,7 @@ enum BaiduSign {
         if !picked.url.isEmpty && picked.csl != "0" {
             var q2 = q
             q2["origin"] = "player"
-            BaiduApi.apiThrottle()
+            BaiduApi.apiThrottleLight()
             if let r2 = try? BaiduApi.http("GET", "https://d.pcs.baidu.com/rest/2.0/pcs/file?" + sortedForm(q2), ua: appUa()),
                let j2 = BaiduApi.jdict(r2.body),
                BaiduApi.i(j2, "errno", BaiduApi.i(j2, "error_code", 0)) == 0 {
@@ -255,7 +255,7 @@ enum BaiduSign {
         q["use"] = "1"
         q["eck"] = "1"
         q["vip"] = vip.isEmpty ? "0" : vip
-        BaiduApi.apiThrottle()
+        BaiduApi.apiThrottleLight()
         let r = try BaiduApi.http("GET", "https://d.pcs.baidu.com/rest/2.0/pcs/file?" + sortedForm(q), ua: appUa())
         guard let j = BaiduApi.jdict(r.body) else { throw IOException("locatedownload(eck) 响应异常 (HTTP \(r.code))") }
         return j
@@ -281,7 +281,7 @@ enum BaiduSign {
         f["clientid"] = devId
         f["cuid"] = devId
         f["sig"] = md5Hex(sortedForm(f) + "&sign_key=" + SAPI_SIGN_KEY)
-        BaiduApi.apiThrottle()
+        BaiduApi.apiThrottleLight()
         let r1 = try BaiduApi.http("POST", "https://passport.baidu.com/v2/sapi/center/getuinfo",
                                    ua: SAPI_UA, postBody: sortedForm(f), timeout: 20)
         guard let j = BaiduApi.jdict(r1.body) else { throw IOException("SAPI 响应异常 (HTTP \(r1.code))") }
@@ -294,7 +294,7 @@ enum BaiduSign {
         do {
             var q = baseParams(devId, md5Hex(bduss))
             q["method"] = "uinfo"
-            BaiduApi.apiThrottle()
+            BaiduApi.apiThrottleLight()
             let rv = try BaiduApi.http("GET", "https://pan.baidu.com/rest/2.0/xpan/nas?" + sortedForm(q), ua: appUa(), timeout: 20)
             if let jv = BaiduApi.jdict(rv.body) {
                 let v = BaiduApi.s(jv, "vip_type")
@@ -308,7 +308,7 @@ enum BaiduSign {
         q["action"] = "ANDROID_ACTIVE_FRONTDESK"
         q["timestamp"] = String(Int64(Date().timeIntervalSince1970 * 1000))
         if !vip.isEmpty { q["vip"] = vip }
-        BaiduApi.apiThrottle()
+        BaiduApi.apiThrottleLight()
         let r2 = try BaiduApi.http("GET", "https://pan.baidu.com/api/report/user?" + sortedForm(q), ua: appUa(), timeout: 20)
         guard let j2 = BaiduApi.jdict(r2.body) else { throw IOException("report/user 响应异常 (HTTP \(r2.code))") }
         let encUinfo = BaiduApi.s(j2, "uinfo")

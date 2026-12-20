@@ -937,6 +937,7 @@ final class TaskManager: ObservableObject {
         var doneBits = [Bool](repeating: false, count: Int(lastBlock - firstBlock + 1))
         var contigNext = firstBlock
         var written: Int64 = 0
+        var live: Int64 = 0   // 1.2.19: 在途字节（块内已收到未落盘）→ 速度/进度实时（原来按 4MB 块跳变=锯齿）
         let nw = min(NW, Int(lastBlock - firstBlock + 1))
         let group = DispatchGroup()
         for _ in 0..<nw {
@@ -977,7 +978,11 @@ final class TaskManager: ObservableObject {
                         buf.reserveCapacity(want)
                         do {
                             let code = try streamer.run(req) { piece in
-                                if buf.count < want { buf.append(piece.prefix(want - buf.count)) }
+                                if buf.count < want {
+                                    let take = piece.prefix(want - buf.count)
+                                    buf.append(take)
+                                    lock.lock(); live += Int64(take.count); lock.unlock()   // 1.2.19: 块内实时计数
+                                }
                             }
                             if code == 200 && lo > 0 { throw IOException("Range 被忽略") }
                             if code != 206 && code != 200 { throw IOException("HTTP \(code)") }
@@ -988,6 +993,7 @@ final class TaskManager: ObservableObject {
                                 lock.lock(); if failure == nil { failure = t.cancelRequested ? CanceledError() : PausedError() }; lock.unlock()
                                 return
                             }
+                            lock.lock(); live -= Int64(buf.count); lock.unlock()   // 1.2.19: 回滚本 attempt 的 live 计数
                             lastE = error
                             Thread.sleep(forTimeInterval: 0.8)
                         }
@@ -1006,6 +1012,7 @@ final class TaskManager: ObservableObject {
                         return
                     }
                     written += Int64(want)
+                    live -= Int64(want)   // 1.2.19: 落盘完成，live → written
                     doneBits[Int(b - firstBlock)] = true
                     while contigNext <= lastBlock && doneBits[Int(contigNext - firstBlock)] { contigNext += 1 }
                     lock.unlock()
@@ -1022,7 +1029,7 @@ final class TaskManager: ObservableObject {
             if bad { abortParStreamers() }
             let now = Date().timeIntervalSince1970
             if now - lastT >= 0.5 {
-                lock.lock(); let cur = off + written; lock.unlock()
+                lock.lock(); let cur = off + written + live; lock.unlock()
                 t.done = cur
                 let inst = Double(cur - lastBytes) / (now - lastT)
                 t.speed = t.speed <= 0 ? Int64(inst) : Int64(Double(t.speed) * 0.6 + inst * 0.4)

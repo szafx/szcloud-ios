@@ -19,6 +19,18 @@ enum BaiduApi {
         lastApi = Date().timeIntervalSince1970
     }
 
+    // 1.2.19: 轻节流（BaiduSign 签名链 locatedownload/SAPI 专用；官方 App 同款节奏，
+    // 不要把 resolve 的 2-4 个请求憋在 900-1600ms 全局节流里 → 加速「标记通用路线→真开下」）
+    private static var lastLight: TimeInterval = 0
+    static func apiThrottleLight() {
+        throttleLock.lock()
+        defer { throttleLock.unlock() }
+        let gap = 0.12 + Double(Int.random(in: 0..<150)) / 1000.0
+        let d = Date().timeIntervalSince1970 - lastLight
+        if d < gap { Thread.sleep(forTimeInterval: gap - d) }
+        lastLight = Date().timeIntervalSince1970
+    }
+
     struct Resp {
         let code: Int
         let body: String
