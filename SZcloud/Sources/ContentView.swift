@@ -27,6 +27,7 @@ struct ContentView: View {
             ExtractLayer()
             UploadLayer()
             ShareLayer()
+            SharePromptLayer()
         }
         .fullScreenCover(item: $M.playerRoute) { r in
             PlayerScreen(spec: r.spec)
@@ -635,6 +636,70 @@ struct ShareLayer: View {
                 if M.sharePicked[f.fsId] != nil { M.sharePicked.removeValue(forKey: f.fsId) }
                 else { M.sharePicked[f.fsId] = f }
             }
+        }
+    }
+}
+
+// MARK: - 「检测到分享链接」底部卡片弹层（1.2.21：同 App 其他弹层风格）
+
+struct SharePromptLayer: View {
+    @ObservedObject var M = AppModel.shared
+
+    var body: some View {
+        if M.sharePrompt {
+            ZStack(alignment: .bottom) {
+                Color.black.opacity(0.35).ignoresSafeArea()
+                    .onTapGesture { M.sharePrompt = false }
+                VStack(spacing: 0) {
+                    SheetChrome(title: "检测到分享链接", onClose: { M.sharePrompt = false }) {
+                        VStack(spacing: 0) {
+                            Text("pan.baidu.com/s/" + M.sharePromptLink)
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(C.link)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 18)
+                                .padding(.top, 4)
+                            if !M.sharePromptPwd.isEmpty {
+                                Text("提取码 " + M.sharePromptPwd + " · 已自动填入")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(Color(hex: 0x5A6474))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color(hex: 0xF1F3F8))
+                                    .cornerRadius(4)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 18)
+                                    .padding(.top, 8)
+                            }
+                            Text("· 打开分享可查看文件列表（可进子目录）\n· 勾选文件可保存到网盘「/来自分享」")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(Color(hex: 0x8A94A6))
+                                .lineSpacing(3)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 18)
+                                .padding(.top, 10)
+                            HStack(spacing: 12) {
+                                LightButton(title: "取消") { M.sharePrompt = false }
+                                PrimaryButton(title: "打开分享") {
+                                    M.sharePrompt = false
+                                    M.openShare(M.sharePromptLink, M.sharePromptPwd)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 14)
+                            .padding(.bottom, 18)
+                        }
+                    }
+                }
+                .background(
+                    RoundedCornerShape(radius: 16, corners: [.topLeft, .topRight])
+                        .fill(Color.white)
+                        .ignoresSafeArea(edges: .bottom)
+                )
+            }
+            .transition(.move(edge: .bottom))
         }
     }
 }

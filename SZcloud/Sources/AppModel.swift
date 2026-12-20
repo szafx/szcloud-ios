@@ -992,6 +992,9 @@ final class AppModel: ObservableObject {
     @Published var shareFiles: [BaiduApi.ShareFile] = []
     @Published var sharePicked: [Int64: BaiduApi.ShareFile] = [:]
     @Published var shareBusy: Bool = false
+    @Published var sharePrompt = false
+    @Published var sharePromptLink: String = ""
+    @Published var sharePromptPwd: String = ""
     private var shareCtx: (surlNo1: String, shareid: String, uk: String, randsk: String)? = nil
     private var lastShareClip: String = ""
 
@@ -1013,19 +1016,34 @@ final class AppModel: ObservableObject {
         return (surl, pwd)
     }
 
-    /// 回前台读剪贴板：发现百度分享链接 → 弹窗询问（iOS 首次会弹系统「允许粘贴」）
+    /// 回前台读剪贴板：发现百度分享链接 → 底部卡片弹层（iOS 首次会弹系统「允许粘贴」）
     func checkClipboardShare() {
+        shareDiag("check entered cookie=\(!BaiduApi.cookie.isEmpty)")
         if BaiduApi.cookie.isEmpty { return }
-        guard let text = UIPasteboard.general.string, !text.isEmpty, text.count <= 500 else { return }
+        let pb = UIPasteboard.general
+        guard pb.hasStrings else { shareDiag("no strings"); return }
+        guard let text = pb.string, !text.isEmpty, text.count <= 500 else { shareDiag("string nil/empty"); return }
+        shareDiag("text=\(text.prefix(50))")
         if text == lastShareClip { return }
         if !text.contains("pan.baidu.com/s/") { return }
         guard let sp = AppModel.parseShareLink(text) else { return }
         lastShareClip = text
-        let msg = "pan.baidu.com/s/" + sp.surl + (sp.pwd.isEmpty ? "" : "\n提取码：" + sp.pwd + "（已自动填入）") + "\n\n打开分享页面？"
         DispatchQueue.main.async {
-            self.alert = AlertKind(title: "检测到网盘分享链接", message: msg, confirm: "打开", cancel: "取消", onConfirm: { [weak self] in
-                self?.openShare(sp.surl, sp.pwd)
-            })
+            self.sharePromptLink = sp.surl
+            self.sharePromptPwd = sp.pwd
+            self.sharePrompt = true
+        }
+    }
+
+    private func shareDiag(_ s: String) {
+        let url = TaskManager.shared.downloadDir().appendingPathComponent("share_diag.log")
+        let line = "\(Int(Date().timeIntervalSince1970)) \(s)\n"
+        if let h = try? FileHandle(forWritingTo: url) {
+            _ = try? h.seekToEnd()
+            try? h.write(contentsOf: Data(line.utf8))
+            try? h.close()
+        } else {
+            try? line.write(to: url, atomically: true, encoding: .utf8)
         }
     }
 
