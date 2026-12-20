@@ -652,7 +652,7 @@ enum BaiduApi {
 
     /// shorturlinfo：surl（带前导1）→ (shareid, uk, errno)；errno -9 = 需要提取码
     static func shareInfo(_ surl: String) throws -> (String, String, Int) {
-        apiThrottle()
+        apiThrottleLight()
         let u = "https://pan.baidu.com/api/shorturlinfo?shorturl=" + enc(surl) + "&web=1&app_id=250528&channel=chunlei&clienttype=0"
         let r = try http("GET", u, ua: UA_WEB, referer: "https://pan.baidu.com/", timeout: 20)
         guard let j = jdict(r.body) else { throw IOException("share info 解析失败") }
@@ -661,7 +661,7 @@ enum BaiduApi {
 
     /// share/verify（surl 去前导1；bioc=1）→ randsk（原样 urlencode 串）
     static func shareVerify(_ surlNo1: String, _ pwd: String) throws -> String {
-        apiThrottle()
+        apiThrottleLight()
         let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
         let u = "https://pan.baidu.com/share/verify?t=\(Int64(Date().timeIntervalSince1970 * 1000))&bioc=1&surl=" + enc(surlNo1)
             + "&channel=chunlei&web=1&app_id=250528&bdstoken=" + BaiduSign.md5Hex(bduss) + "&clienttype=0"
@@ -677,7 +677,7 @@ enum BaiduApi {
 
     /// share/list（modern：shorturl + root/view_mode + web=5；dir 空 = 分享根）→ 文件列表；randsk 可空
     static func shareList(_ surlNo1: String, _ randsk: String, _ dir: String) throws -> [ShareFile] {
-        apiThrottle()
+        apiThrottleLight()
         let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
         let root = dir.isEmpty
         var u = "https://pan.baidu.com/share/list?web=5&app_id=250528&desc=1&showempty=0&page=1&num=100&order=time&shorturl="
@@ -703,7 +703,7 @@ enum BaiduApi {
 
     /// 转存：share/transfer（sekey=randsk URL 解码后传；ondup=newcopy）→ extra.list（每项 to/to_fs_id/from_fs_id）
     static func shareTransfer(_ shareid: String, _ shareUk: String, _ randskDecoded: String, _ fsidListJson: String, _ savePath: String) throws -> [[String: Any]] {
-        apiThrottle()
+        apiThrottleLight()
         let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
         let u = "https://pan.baidu.com/share/transfer?shareid=\(shareid)&from=\(shareUk)&sekey=" + enc(randskDecoded)
             + "&ondup=newcopy&channel=chunlei&web=1&app_id=250528&bdstoken=" + BaiduSign.md5Hex(bduss) + "&clienttype=0"
@@ -722,7 +722,7 @@ enum BaiduApi {
     /// 分享者信息（pcloud/user/getinfo）→ (uname, avatar_url)
     static func shareUserInfo(_ uk: String) -> (String, String) {
         do {
-            apiThrottle()
+            apiThrottleLight()
             let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
             let u = "https://pan.baidu.com/pcloud/user/getinfo?query_uk=\(uk)&bdstoken=" + BaiduSign.md5Hex(bduss)
                 + "&channel=chunlei&clienttype=0&web=1&app_id=250528"
@@ -735,7 +735,7 @@ enum BaiduApi {
     /// 建目录（幂等：已存在等错误忽略）
     static func ensureDir(_ path: String) {
         do {
-            apiThrottle()
+            apiThrottleLight()
             let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
             let u = "https://pan.baidu.com/api/create?a=commit&bdstoken=" + BaiduSign.md5Hex(bduss)
                 + "&channel=chunlei&web=1&app_id=250528&clienttype=0"
