@@ -356,7 +356,13 @@ enum PcdnClient {
     // MARK: - fgid / uk
 
     /// cms/fgid?method=query&path=... → fgid（32hex 小写）+ fsize
+    // 1.2.18: fgid/uk 缓存（同一文件重试/同账号多次下载省掉 2 次 900-1600ms apiThrottle + 网络）
+    private static var fgidCache: [String: (String, Int64)] = [:]
+    private static var ukCacheValue: Int64 = 0
+    private static var ukCacheKey = ""
+
     static func fgid(_ path: String) throws -> (fgid: String, fsize: Int64) {
+        if let c = fgidCache[path] { return c }
         let enc = path.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? path
         BaiduApi.apiThrottle()
         let r = try BaiduApi.http("GET", "https://pan.baidu.com/cms/fgid?method=query&path=" + enc, ua: P2SP_UA)
@@ -366,16 +372,21 @@ enum PcdnClient {
         let fg = BaiduApi.s(j, "fgid").lowercased()
         let fsize = BaiduApi.l(j, "fsize", 0)
         guard !fg.isEmpty, fsize > 0 else { throw IOException("fgid 结果不完整") }
+        fgidCache[path] = (fg, fsize)
         return (fg, fsize)
     }
 
     /// 账号 uk（query_peer 的 uk/new_uk；服务端其实不校验，填自己的即可）
     static func getUk() throws -> Int64 {
+        let key = BaiduApi.md5Hex(BaiduSign.cookieVal(BaiduApi.cookie, "BDUSS"))
+        if ukCacheValue > 0 && key == ukCacheKey { return ukCacheValue }
         BaiduApi.apiThrottle()
         let r = try BaiduApi.http("GET", "https://pan.baidu.com/api/gettemplatevariable?fields=%5B%22uk%22%5D", ua: BaiduApi.UA_WEB)
         guard let j = BaiduApi.jdict(r.body), let res = BaiduApi.jdict(j["result"]) else { throw IOException("取 uk 失败") }
         let uk = Int64(BaiduApi.s(res, "uk")) ?? 0
         if uk <= 0 { throw IOException("uk 为空") }
+        ukCacheValue = uk
+        ukCacheKey = key
         return uk
     }
 

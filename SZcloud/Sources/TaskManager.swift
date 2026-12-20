@@ -340,6 +340,9 @@ final class TaskManager: ObservableObject {
         }
     }
 
+    // 1.2.18: PCDN 无节点/无 fgid 记忆 → 30 分钟跳过 PCDN 阶段
+    private var pcdnSkipUntil: [String: TimeInterval] = [:]
+
     private func is31329(_ e: Error) -> Bool {
         (e as? IOException)?.message.contains("31329") == true
     }
@@ -395,18 +398,26 @@ final class TaskManager: ObservableObject {
             var done = false
 
             // ① 主通道 PCDN（bcsp2p 多源直拉，8 连接并行 1MiB 块，免券、无账号风控、全文件类型）
-            t.route = TaskManager.ROUTE_PCDN
-            t.note = ""
-            persist()
-            bump()
-            do {
-                try downloadPcdn(t)
-                done = true
-            } catch let e as PausedError { throw e
-            } catch let e as CanceledError { throw e
-            } catch {
-                // PCDN 失败（无节点/拉块全灭）→ 静默降级通用路线；错误写 Documents/pcdn_diag.log
-                pcdnDiag("fail: " + ((error as? IOException)?.message ?? "\(error)"))
+            // 1.2.18: PCDN 无节点/无 fgid 记忆 30 分钟 → 下次直接跳过 PCDN 阶段（省启动等待）
+            let skipPcdn = (pcdnSkipUntil[t.path] ?? 0) > Date().timeIntervalSince1970
+            if !skipPcdn {
+                t.route = TaskManager.ROUTE_PCDN
+                t.note = ""
+                persist()
+                bump()
+                do {
+                    try downloadPcdn(t)
+                    done = true
+                } catch let e as PausedError { throw e
+                } catch let e as CanceledError { throw e
+                } catch {
+                    // PCDN 失败（无节点/拉块全灭）→ 静默降级通用路线；错误写 Documents/pcdn_diag.log
+                    let em = (error as? IOException)?.message ?? "\(error)"
+                    pcdnDiag("fail: " + em)
+                    if em.contains("无可用节点") || em.contains("fgid") {
+                        pcdnSkipUntil[t.path] = Date().timeIntervalSince1970 + 1800
+                    }
+                }
             }
 
             if !done {
@@ -420,7 +431,7 @@ final class TaskManager: ObservableObject {
                     glink = try BaiduSign.resolve(t.path)
                 } catch let e as PausedError { throw e
                 } catch let e as CanceledError { throw e
-                } catch { glink = nil }
+                } catch { pcdnDiag("通用路线 resolve fail: " + ((error as? IOException)?.message ?? "\(error)")); glink = nil }
 
                 if let g = glink, BaiduSign.cslOf(g) == "0" {
                     do {
@@ -428,7 +439,7 @@ final class TaskManager: ObservableObject {
                         done = true
                     } catch let e as PausedError { throw e
                     } catch let e as CanceledError { throw e
-                    } catch { }
+                    } catch { pcdnDiag("通用路线(csl0) fail: " + ((error as? IOException)?.message ?? "\(error)")) }
                 } else if let g = glink {
                     // csl≠0（大文件限速）：视频先试 dlna（多媒体路线 csl=0 5-11MB/s），其余走 origin=player 链（csl=1001 ~1MB/s）
                     if video {
@@ -443,7 +454,7 @@ final class TaskManager: ObservableObject {
                             }
                         } catch let e as PausedError { throw e
                         } catch let e as CanceledError { throw e
-                        } catch { }
+                        } catch { pcdnDiag("多媒体路线 fail: " + ((error as? IOException)?.message ?? "\(error)")) }
                     }
                     if !done {
                         t.route = TaskManager.ROUTE_GENERAL
@@ -455,7 +466,7 @@ final class TaskManager: ObservableObject {
                             done = true
                         } catch let e as PausedError { throw e
                         } catch let e as CanceledError { throw e
-                        } catch { }
+                        } catch { pcdnDiag("通用路线(csl≠0) fail: " + ((error as? IOException)?.message ?? "\(error)")) }
                     }
                 }
                 // ③ 最后兜底：普通通道（filemetas，csl=80 慢速）
@@ -464,7 +475,15 @@ final class TaskManager: ObservableObject {
                     t.note = "快通道失败 → 普通通道（慢）"
                     persist()
                     let links = try BaiduApi.fileMetasDlink(t.fsId)
-                    try download(t, dlink: links, chunk: 0, ua: BaiduApi.UA_DL)
+                    // 1.2.18: filemetas dlink 只认 ≤4MB 有界 Range（开区间 Range → 403 hitcode:104）→ 4MB 串行分块
+                    do {
+                        try download(t, dlink: links, chunk: BaiduSign.CHUNK, ua: BaiduApi.UA_DL, serialOnly: true)
+                    } catch let e as PausedError { throw e
+                    } catch let e as CanceledError { throw e
+                    } catch {
+                        pcdnDiag("普通通道 fail: " + ((error as? IOException)?.message ?? "\(error)"))
+                        throw error
+                    }
                     done = true
                 }
                 if !done { throw IOException("所有通道均失败") }
@@ -669,7 +688,8 @@ final class TaskManager: ObservableObject {
     }
 
     /// 单连接顺序下载 + .part 断点续传 + 冲突自动改名；chunk>0 时按块串行 Range（通用路线 4MB 上限）
-    private func download(_ t: BFTask, dlink: String, chunk: Int64, ua: String) throws {
+    /// serialOnly: true = 强制串行分块（普通通道 filemetas 链接，1.2.18）
+    private func download(_ t: BFTask, dlink: String, chunk: Int64, ua: String, serialOnly: Bool = false) throws {
         let dir = downloadDir()
         var nm = TaskManager.safeName(t.saveName.isEmpty ? t.name : t.saveName)
         var dst = dir.appendingPathComponent(nm)
@@ -718,7 +738,7 @@ final class TaskManager: ObservableObject {
             do {
                 if chunk > 0 {
                     // 1.2.15: 通用路线(csl=0/1001) 与 dlna 走 IDM 式并行分块（csl=80 并行无效→保持单连接串行）
-                    if limit <= 0 && !dlink.contains("csl=80") {
+                    if limit <= 0 && !serialOnly && !dlink.contains("csl=80") {
                         try streamParallel(t, dlink: dlink, fh: fh, offset: offset, total: total, chunk: chunk, ua: ua)
                     } else {
                         try streamChunked(t, dlink: dlink, fh: fh, offset: offset, total: total, limit: limit, chunk: chunk, ua: ua)
