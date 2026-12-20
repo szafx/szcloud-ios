@@ -235,7 +235,9 @@ struct MinePage: View {
         case "invalid", "banned": return C.redErr
         default: return C.textSub
         }
-    }    private var riskRow: some View {
+    }
+
+    private var riskRow: some View {
         HStack(spacing: 0) {
             Icon(name: "ic_v_check", size: 20, tint: C.teal)
             Text("账号状态")
