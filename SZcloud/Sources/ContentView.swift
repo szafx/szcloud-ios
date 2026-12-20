@@ -579,7 +579,7 @@ struct ShareLayer: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     Hairline()
-                    Text(pickedCount == 0 ? "勾选文件后保存到网盘" : "保存到网盘并下载（\(pickedCount) 项）")
+                    Text(pickedCount == 0 ? "勾选文件后保存到网盘" : "保存到网盘（\(pickedCount) 项）")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundColor(pickedCount == 0 ? C.textSub : .white)
                         .frame(maxWidth: .infinity)

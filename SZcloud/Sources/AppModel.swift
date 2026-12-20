@@ -1088,6 +1088,7 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 转存到 /来自分享（只进网盘不自动下载）→ 跳网盘页显示 /来自分享
     func shareTransferAndDownload() {
         guard let ctx = shareCtx else { return }
         let picked = Array(sharePicked.values)
@@ -1099,27 +1100,14 @@ final class AppModel: ObservableObject {
                 BaiduApi.ensureDir("/来自分享")
                 let decoded = ctx.randsk.removingPercentEncoding ?? ctx.randsk
                 let extra = try BaiduApi.shareTransfer(ctx.shareid, ctx.uk, decoded, ids, "/来自分享")
-                var byId: [Int64: BaiduApi.ShareFile] = [:]
-                for f in picked { byId[f.fsId] = f }
-                var added = 0
-                let tm = TaskManager.shared
-                for o in extra {
-                    let to = (o["to"] as? String) ?? ""
-                    let toId = (o["to_fs_id"] as? NSNumber)?.int64Value ?? 0
-                    let fromId = (o["from_fs_id"] as? NSNumber)?.int64Value ?? 0
-                    if to.isEmpty || toId == 0 { continue }
-                    let nm = (to as NSString).lastPathComponent
-                    let size = byId[fromId]?.size ?? 0
-                    _ = tm.add(to, nm, size, toId)
-                    added += 1
-                }
-                let fadded = added
+                let fadded = extra.count
                 DispatchQueue.main.async {
                     self.shareBusy = false
                     self.shareVisible = false
                     self.sharePicked = [:]
-                    self.showToast("已转存 \(fadded) 项到「/来自分享」并加入下载队列")
-                    self.switchTab(1)
+                    self.showToast("已保存 \(fadded) 项到「/来自分享」")
+                    self.loadDir("/来自分享")
+                    self.switchTab(0)
                 }
             } catch {
                 DispatchQueue.main.async {
