@@ -59,11 +59,25 @@ struct TransferPage: View {
         allTasks.filter { $0.status == BFTask.DOWNLOADING }.reduce(0) { $0 + $1.speed }
     }
 
-    /// 左上角标题：有进行中任务时「下载中 <总速度>」（官方 App 传输页同款）
+    /// 1.2.20: 总下载进度（全部进行中任务 done/size 合计）%
+    private var totalProgressPct: Int? {
+        let act = allTasks.filter {
+            $0.status == BFTask.QUEUED || $0.status == BFTask.PREPARING || $0.status == BFTask.DOWNLOADING
+        }
+        let totalSize = act.reduce(Int64(0)) { $0 + max(0, $1.size) }
+        guard totalSize > 0 else { return nil }
+        let totalDone = act.reduce(Int64(0)) { $0 + max(0, $1.done) }
+        return Int(min(100, max(0, totalDone * 100 / totalSize)))
+    }
+
+    /// 左上角标题：有进行中任务时「下载中 <总进度%> · <总速度>」（官方 App 传输页同款）
     private var titleText: String {
         guard hasActive else { return "传输列表" }
+        var s = "下载中"
+        if let p = totalProgressPct { s += " \(p)%" }
         let sp = totalSpeed
-        return sp > 0 ? "下载中 " + fmtSpeed(sp) : "下载中..."
+        if sp > 0 { s += " · " + fmtSpeed(sp) }
+        return s
     }
 
     private var rows: [Row] {
@@ -344,6 +358,13 @@ struct TransferPage: View {
             }
             .padding(.leading, 12)
             Spacer(minLength: 0)
+            // 1.2.20: 进度百分比（进度条后/暂停按钮前）
+            if showProg {
+                Text("\(Int(min(100, Double(t.done) * 100.0 / Double(max(1, t.size)))))%")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Color(hex: 0x8A94A6))
+                    .padding(.trailing, 4)
+            }
             if showCircle {
                 CircleCheck(checked: checked, size: 22)
                     .frame(width: 42, height: 46)
