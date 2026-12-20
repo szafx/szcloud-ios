@@ -136,9 +136,10 @@ final class TaskManager: ObservableObject {
 
     /// 1.2.22 慢任务让路：任务进慢速链（csl≠0 通用路线 / 普通通道）→ 从队列挑一个「非慢候选」并行跑。
     /// 非慢候选 = 小文件（size < ~300MB，locatedownload 对这类一般给 csl=0 快链）。最多 1 个 helper。
-    private func scheduleHelper() {
+    @discardableResult
+    private func scheduleHelper() -> Bool {
         cond.lock()
-        if helperActive { cond.unlock(); return }
+        if helperActive { cond.unlock(); return true }
         let FAST_MAX: Int64 = 300 * 1024 * 1024
         var idx = -1
         for (i, q) in queue.enumerated() {
@@ -151,13 +152,67 @@ final class TaskManager: ObservableObject {
             helperActive = true
         }
         cond.unlock()
-        guard let c = cand else { return }
+        guard let c = cand else { return false }
         let th = Thread { [weak self] in
             self?.runTask(c)
             self?.helperActive = false
-            self?.scheduleHelper()   // 1.2.22: 慢任务还在 → 继续放行下一个快候选
+            if self?.scheduleHelper() != true { self?.resumeYielded() }   // 1.2.23: 快任务跑完 → 恢复挂起的慢任务
         }
         th.name = "bd-dl-helper"
+        th.start()
+        return true
+    }
+
+    /// 1.2.23: 有没有慢任务在等（挂起中）或在跑（slowRoute）
+    private func hasSlowWaiting() -> Bool {
+        if running.contains(where: { $0.slowRoute }) { return true }
+        return all.contains { $0.yielded && $0.status == BFTask.PAUSED }
+    }
+
+    /// 1.2.23: 挂起一个正在跑的慢任务让路（内部，非用户暂停）
+    private func yieldRunning(_ t: BFTask) {
+        t.yielded = true
+        t.note = "慢速让路中 · 等快任务跑完自动恢复"
+        t.pauseRequested = true
+        abortTask(t)   // 立刻掐断在途连接 → runTask 走 PausedError → status=PAUSED
+    }
+
+    /// 1.2.23: 快任务全部跑完 → 自动恢复被挂起的慢任务（断点续传）
+    private func resumeYielded() {
+        let rs = all.filter { $0.yielded && $0.status == BFTask.PAUSED && !$0.removed && !$0.cancelRequested }
+        for a in rs { resume(a) }
+    }
+
+    /// 1.2.23 速度慢判定：在跑任务（PCDN 等）持续 20s 速度 <300KB/s → 视同慢任务（让路）
+    private func startSlowWatchdog() {
+        let th = Thread { [weak self] in
+            while true {
+                Thread.sleep(forTimeInterval: 5)
+                guard let self = self else { return }
+                let now = Date().timeIntervalSince1970
+                var kickSlow: [BFTask] = []
+                for t in self.running {
+                    if t.status != BFTask.DOWNLOADING || t.slowRoute { continue }
+                    if t.speed > 0 && t.speed < 300_000 {
+                        if t.slowSince == 0 {
+                            t.slowSince = now
+                        } else if now - t.slowSince >= 20 {
+                            t.slowRoute = true
+                            t.slowSince = 0
+                            kickSlow.append(t)
+                        }
+                    } else {
+                        t.slowSince = 0
+                    }
+                }
+                if !kickSlow.isEmpty && self.scheduleHelper() {
+                    for t in kickSlow where t.status == BFTask.DOWNLOADING && !t.yielded {
+                        self.yieldRunning(t)
+                    }
+                }
+            }
+        }
+        th.name = "bd-slow-watchdog"
         th.start()
     }
 
@@ -166,6 +221,7 @@ final class TaskManager: ObservableObject {
         cooldownUntil = Prefs.cooldownUntil
         restore()
         startWorker()
+        startSlowWatchdog()
     }
 
     func bump() { DispatchQueue.main.async { self.rev &+= 1 } }
@@ -215,9 +271,14 @@ final class TaskManager: ObservableObject {
         t.queued = true
         queue.append(t)
         cond.signal()
-        let kick = running.contains(where: { $0.slowRoute })
+        let slowWait = hasSlowWaiting()
         cond.unlock()
-        if kick { scheduleHelper() }   // 1.2.22: 有慢任务在跑 → 新入队的快候选直接并行拉起
+        // 1.2.23: 有慢任务在等/在跑 → 拉起快任务；并把正在跑的慢任务挂起让路
+        if slowWait && scheduleHelper() {
+            for r in running where r.slowRoute && r.status == BFTask.DOWNLOADING && !r.yielded {
+                yieldRunning(r)
+            }
+        }
     }
 
     func pause(_ t: BFTask) {
@@ -236,6 +297,10 @@ final class TaskManager: ObservableObject {
         guard BFTask.PAUSED == t.status else { return }
         t.pauseRequested = false
         t.cancelRequested = false
+        t.yielded = false
+        t.slowRoute = false
+        t.slowSince = 0
+        if t.note.hasPrefix("慢速让路中") { t.note = "" }
         t.status = BFTask.QUEUED
         enqueue(t)
         persist()
@@ -502,8 +567,15 @@ final class TaskManager: ObservableObject {
                         if g.contains("csl=80") { t.note = "大文件被百度限速 · 用券可提速" }
                         persist()
                         bump()
-                        t.slowRoute = true     // 1.2.22: 慢速链 → 让路调度（拉队列里的快任务并行）
-                        scheduleHelper()
+                        t.slowRoute = true
+                        if scheduleHelper() {  // 1.2.23: 有快任务在跑/被拉起 → 挂起让路（跑完自动恢复）
+                            t.yielded = true
+                            t.note = "慢速让路中 · 等快任务跑完自动恢复"
+                            t.status = BFTask.PAUSED
+                            persist()
+                            bump()
+                            return
+                        }
                         do {
                             try download(t, dlink: g, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
                             done = true
@@ -517,8 +589,15 @@ final class TaskManager: ObservableObject {
                     t.route = TaskManager.ROUTE_PLAIN
                     t.note = "快通道失败 → 普通通道（慢）"
                     persist()
-                    t.slowRoute = true     // 1.2.22: 普通通道也是慢速链 → 让路调度
-                    scheduleHelper()
+                    t.slowRoute = true
+                    if scheduleHelper() {  // 1.2.23: 有快任务在跑/被拉起 → 挂起让路
+                        t.yielded = true
+                        t.note = "慢速让路中 · 等快任务跑完自动恢复"
+                        t.status = BFTask.PAUSED
+                        persist()
+                        bump()
+                        return
+                    }
                     let links = try BaiduApi.fileMetasDlink(t.fsId)
                     // 1.2.18: filemetas dlink 只认 ≤4MB 有界 Range（开区间 Range → 403 hitcode:104）→ 4MB 串行分块
                     do {

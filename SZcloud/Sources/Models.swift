@@ -16,6 +16,8 @@ struct BFile: Identifiable, Hashable {
 /// 下载任务（对应安卓 Task/TaskManager 数据结构）
 final class BFTask: Identifiable {
     var slowRoute = false   // 1.2.22: 当前处于慢速链（csl≠0/普通通道）→ 慢任务让路调度
+    var yielded = false     // 1.2.23: 慢速让路挂起（非用户暂停；快任务跑完自动恢复）
+    var slowSince: TimeInterval = 0   // 1.2.23: 速度慢判定（watchdog）起算时间
     static let QUEUED = "queued"
     static let PREPARING = "preparing"
     static let DOWNLOADING = "downloading"
