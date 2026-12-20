@@ -1,5 +1,6 @@
 import SwiftUI
 import Foundation
+import UIKit
 
 /// 全局状态（对应安卓 MainActivity 的全部字段与逻辑）
 final class AppModel: ObservableObject {
@@ -979,6 +980,151 @@ final class AppModel: ObservableObject {
                     self.maybeRefreshTrialStatus()
                 } else {
                     self.showToast("没有可领取的试用（可能今日已领完）")
+                }
+            }
+        }
+    }
+
+    // ---------- 分享链接（剪贴板检测 → 分享页 → 转存到 /来自分享 并下载；1.2.21） ----------
+
+    @Published var shareVisible = false
+    @Published var shareTitleDir: String = ""
+    @Published var shareFiles: [BaiduApi.ShareFile] = []
+    @Published var sharePicked: [Int64: BaiduApi.ShareFile] = [:]
+    @Published var shareBusy: Bool = false
+    private var shareCtx: (surlNo1: String, shareid: String, uk: String, randsk: String)? = nil
+    private var lastShareClip: String = ""
+
+    /// 从文本解析分享短码（含前导1）与提取码
+    static func parseShareLink(_ text: String) -> (surl: String, pwd: String)? {
+        let ns = text as NSString
+        guard let re = try? NSRegularExpression(pattern: "pan\\.baidu\\.com/s/([A-Za-z0-9_\\-]+)"),
+              let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let surl = ns.substring(with: m.range(at: 1))
+        var pwd = ""
+        if let p = try? NSRegularExpression(pattern: "[?&]pwd=([A-Za-z0-9]{4})"),
+           let pm = p.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
+            pwd = ns.substring(with: pm.range(at: 1))
+        }
+        if pwd.isEmpty, let p2 = try? NSRegularExpression(pattern: "(?:提取码|密码|访问码)\\s*[:：]?\\s*([A-Za-z0-9]{4})"),
+           let pm2 = p2.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
+            pwd = ns.substring(with: pm2.range(at: 1))
+        }
+        return (surl, pwd)
+    }
+
+    /// 回前台读剪贴板：发现百度分享链接 → 弹窗询问（iOS 首次会弹系统「允许粘贴」）
+    func checkClipboardShare() {
+        if BaiduApi.cookie.isEmpty { return }
+        guard let text = UIPasteboard.general.string, !text.isEmpty, text.count <= 500 else { return }
+        if text == lastShareClip { return }
+        if !text.contains("pan.baidu.com/s/") { return }
+        guard let sp = AppModel.parseShareLink(text) else { return }
+        lastShareClip = text
+        let msg = "pan.baidu.com/s/" + sp.surl + (sp.pwd.isEmpty ? "" : "\n提取码：" + sp.pwd + "（已自动填入）") + "\n\n打开分享页面？"
+        DispatchQueue.main.async {
+            self.alert = AlertKind(title: "检测到网盘分享链接", message: msg, confirm: "打开", cancel: "取消", onConfirm: { [weak self] in
+                self?.openShare(sp.surl, sp.pwd)
+            })
+        }
+    }
+
+    func openShare(_ surlFull: String, _ pwd: String) {
+        DispatchQueue.global().async {
+            do {
+                let (shareid, uk, errno) = try BaiduApi.shareInfo(surlFull)
+                if shareid.isEmpty {
+                    DispatchQueue.main.async { self.showToast("分享不存在 (errno \(errno))") }
+                    return
+                }
+                let surlNo1 = surlFull.hasPrefix("1") ? String(surlFull.dropFirst()) : surlFull
+                var randsk = ""
+                if errno == -9 {
+                    if pwd.isEmpty {
+                        DispatchQueue.main.async { self.askSharePwd(surlFull, "该分享需要提取码") }
+                        return
+                    }
+                    randsk = try BaiduApi.shareVerify(surlNo1, pwd)
+                }
+                let files = try BaiduApi.shareList(surlNo1, randsk, "")
+                DispatchQueue.main.async {
+                    self.shareCtx = (surlNo1, shareid, uk, randsk)
+                    self.shareTitleDir = ""
+                    self.shareFiles = files
+                    self.shareVisible = true
+                }
+            } catch {
+                let msg = (error as? IOException)?.message ?? "\(error)"
+                DispatchQueue.main.async {
+                    if msg.contains("提取码") { self.askSharePwd(surlFull, msg) }
+                    else { self.showToast("打开分享失败：" + msg) }
+                }
+            }
+        }
+    }
+
+    private func askSharePwd(_ surlFull: String, _ hint: String) {
+        alert = AlertKind(title: "输入提取码", message: hint, input: "", placeholder: "提取码",
+                          confirm: "确定", cancel: "取消", onConfirm: nil,
+                          onConfirmInput: { [weak self] t in
+            self?.openShare(surlFull, t.trimmingCharacters(in: .whitespaces))
+        })
+    }
+
+    func shareNavigate(_ dir: String) {
+        guard let ctx = shareCtx else { return }
+        shareBusy = true
+        DispatchQueue.global().async {
+            do {
+                let files = try BaiduApi.shareList(ctx.surlNo1, ctx.randsk, dir)
+                DispatchQueue.main.async {
+                    self.shareBusy = false
+                    self.shareTitleDir = dir
+                    self.shareFiles = files
+                }
+            } catch {
+                DispatchQueue.main.async { self.shareBusy = false; self.showToast("列表失败") }
+            }
+        }
+    }
+
+    func shareTransferAndDownload() {
+        guard let ctx = shareCtx else { return }
+        let picked = Array(sharePicked.values)
+        if picked.isEmpty { return }
+        shareBusy = true
+        let ids = "[" + picked.map { String($0.fsId) }.joined(separator: ",") + "]"
+        DispatchQueue.global().async {
+            do {
+                BaiduApi.ensureDir("/来自分享")
+                let decoded = ctx.randsk.removingPercentEncoding ?? ctx.randsk
+                let extra = try BaiduApi.shareTransfer(ctx.shareid, ctx.uk, decoded, ids, "/来自分享")
+                var byId: [Int64: BaiduApi.ShareFile] = [:]
+                for f in picked { byId[f.fsId] = f }
+                var added = 0
+                let tm = TaskManager.shared
+                for o in extra {
+                    let to = (o["to"] as? String) ?? ""
+                    let toId = (o["to_fs_id"] as? NSNumber)?.int64Value ?? 0
+                    let fromId = (o["from_fs_id"] as? NSNumber)?.int64Value ?? 0
+                    if to.isEmpty || toId == 0 { continue }
+                    let nm = (to as NSString).lastPathComponent
+                    let size = byId[fromId]?.size ?? 0
+                    _ = tm.add(to, nm, size, toId)
+                    added += 1
+                }
+                let fadded = added
+                DispatchQueue.main.async {
+                    self.shareBusy = false
+                    self.shareVisible = false
+                    self.sharePicked = [:]
+                    self.showToast("已转存 \(fadded) 项到「/来自分享」并加入下载队列")
+                    self.switchTab(1)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.shareBusy = false
+                    self.showToast("转存失败：" + ((error as? IOException)?.message ?? "\(error)"))
                 }
             }
         }

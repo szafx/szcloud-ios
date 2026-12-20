@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 根界面：四 tab（网盘/传输/本地/我的）+ 底部导航 + 全局覆盖层（Toast / Alert / 弹层 / 解压 / 上传）
 struct ContentView: View {
@@ -25,6 +26,7 @@ struct ContentView: View {
             SheetLayer()
             ExtractLayer()
             UploadLayer()
+            ShareLayer()
         }
         .fullScreenCover(item: $M.playerRoute) { r in
             PlayerScreen(spec: r.spec)
@@ -33,6 +35,9 @@ struct ContentView: View {
             LoginScreen()
         }
         .onAppear { boot() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            AppModel.shared.checkClipboardShare()   // 1.2.21: 回前台查剪贴板分享链接
+        }
     }
 
     private func boot() {
@@ -515,6 +520,120 @@ struct UploadLayer: View {
                     .background(Color.white)
                     .cornerRadius(14)
                 }
+            }
+        }
+    }
+}
+
+// MARK: - 分享链接浮层（1.2.21：剪贴板分享 → 列表 → 勾选 → 转存到 /来自分享 并下载）
+
+struct ShareLayer: View {
+    @ObservedObject var M = AppModel.shared
+
+    private var pickedCount: Int { M.sharePicked.count }
+
+    var body: some View {
+        if M.shareVisible {
+            ZStack {
+                Color.white.ignoresSafeArea()
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        Text(M.shareTitleDir.isEmpty ? "✕" : "‹ 返回")
+                            .font(.system(size: 15))
+                            .foregroundColor(C.link)
+                            .padding(8)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if M.shareTitleDir.isEmpty { M.shareVisible = false; return }
+                                var d = M.shareTitleDir
+                                if let i = d.lastIndex(of: "/"), i != d.startIndex {
+                                    d = String(d[..<i])
+                                } else { d = "" }
+                                M.shareNavigate(d)
+                            }
+                        Text(M.shareTitleDir.isEmpty ? "分享文件" : "分享文件 · " + (M.shareTitleDir as NSString).lastPathComponent)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(C.textMain)
+                            .lineLimit(1)
+                            .padding(.leading, 4)
+                        Spacer(minLength: 0)
+                        if M.shareBusy { ProgressView().scaleEffect(0.8) }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.top, 6)
+                    .padding(.bottom, 4)
+                    Hairline()
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(M.shareFiles.enumerated()), id: \.offset) { _, f in
+                                shareRow(f)
+                                Hairline().padding(.leading, 40)
+                            }
+                            if M.shareFiles.isEmpty && !M.shareBusy {
+                                Text("（空文件夹）")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(C.textSub)
+                                    .padding(.top, 30)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Hairline()
+                    Text(pickedCount == 0 ? "勾选文件后保存到网盘" : "保存到网盘并下载（\(pickedCount) 项）")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(pickedCount == 0 ? C.textSub : .white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(pickedCount == 0 ? C.btnLight : C.link)
+                        .clipShape(RoundedCornerShape(radius: 24, corners: [.topLeft, .bottomLeft, .topRight, .bottomRight]))
+                        .contentShape(Rectangle())
+                        .onTapGesture { if pickedCount > 0 && !M.shareBusy { M.shareTransferAndDownload() } }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, 10)
+                }
+            }
+            .transition(.move(edge: .bottom))
+        }
+    }
+
+    private func shareRow(_ f: BaiduApi.ShareFile) -> some View {
+        let picked = M.sharePicked[f.fsId] != nil
+        return HStack(spacing: 0) {
+            if f.isDir {
+                Text("📁").font(.system(size: 17)).frame(width: 30)
+            } else {
+                Image(systemName: picked ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 17))
+                    .foregroundColor(picked ? C.link : C.textSub)
+                    .frame(width: 30)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(f.name)
+                    .font(.system(size: 14))
+                    .foregroundColor(C.textMain)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if !f.isDir {
+                    Text(Fmt.sizeB(f.size))
+                        .font(.system(size: 11))
+                        .foregroundColor(C.textSub)
+                }
+            }
+            Spacer(minLength: 0)
+            if f.isDir {
+                Text("›").font(.system(size: 18)).foregroundColor(C.textLight)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if f.isDir {
+                M.shareNavigate(f.path)
+            } else {
+                if M.sharePicked[f.fsId] != nil { M.sharePicked.removeValue(forKey: f.fsId) }
+                else { M.sharePicked[f.fsId] = f }
             }
         }
     }

@@ -624,6 +624,111 @@ enum BaiduApi {
         return i(j, "err_code", -1)
     }
 
+    // ===== 分享链接（shorturlinfo → verify → list → transfer；12-20 实测）=====
+    static func httpCk(_ method: String, _ urlStr: String, ua: String, referer: String? = nil,
+                       postBody: String? = nil, timeout: TimeInterval = 30, cookieOverride: String) throws -> Resp {
+        guard let url = URL(string: urlStr) else { throw IOException("URL 非法") }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        if !cookieOverride.isEmpty { req.setValue(cookieOverride, forHTTPHeaderField: "Cookie") }
+        if let referer = referer { req.setValue(referer, forHTTPHeaderField: "Referer") }
+        if let postBody = postBody {
+            req.httpBody = postBody.data(using: .utf8)
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        }
+        return try sendSync(req)
+    }
+
+    struct ShareFile {
+        let name: String
+        let size: Int64
+        let isDir: Bool
+        let fsId: Int64
+        let path: String
+    }
+
+    /// shorturlinfo：surl（带前导1）→ (shareid, uk, errno)；errno -9 = 需要提取码
+    static func shareInfo(_ surl: String) throws -> (String, String, Int) {
+        apiThrottle()
+        let u = "https://pan.baidu.com/api/shorturlinfo?shorturl=" + enc(surl) + "&web=1&app_id=250528&channel=chunlei&clienttype=0"
+        let r = try http("GET", u, ua: UA_WEB, referer: "https://pan.baidu.com/", timeout: 20)
+        guard let j = jdict(r.body) else { throw IOException("share info 解析失败") }
+        return (s(j, "shareid"), s(j, "uk"), i(j, "errno", -1))
+    }
+
+    /// share/verify（surl 去前导1；bioc=1）→ randsk（原样 urlencode 串）
+    static func shareVerify(_ surlNo1: String, _ pwd: String) throws -> String {
+        apiThrottle()
+        let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
+        let u = "https://pan.baidu.com/share/verify?t=\(Int64(Date().timeIntervalSince1970 * 1000))&bioc=1&surl=" + enc(surlNo1)
+            + "&channel=chunlei&web=1&app_id=250528&bdstoken=" + BaiduSign.md5Hex(bduss) + "&clienttype=0"
+        let r = try http("POST", u, ua: UA_WEB, referer: "https://pan.baidu.com/",
+                         postBody: "pwd=" + enc(pwd) + "&vcode=&vcode_str=", timeout: 20)
+        guard let j = jdict(r.body) else { throw IOException("verify 响应异常") }
+        let ec = i(j, "errno", -1)
+        if ec != 0 { throw IOException("提取码校验失败 (errno \(ec))") }
+        let rs = s(j, "randsk")
+        if rs.isEmpty { throw IOException("verify 无 randsk") }
+        return rs
+    }
+
+    /// share/list（modern：shorturl + root/view_mode + web=5；dir 空 = 分享根）→ 文件列表；randsk 可空
+    static func shareList(_ surlNo1: String, _ randsk: String, _ dir: String) throws -> [ShareFile] {
+        apiThrottle()
+        let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
+        let root = dir.isEmpty
+        var u = "https://pan.baidu.com/share/list?web=5&app_id=250528&desc=1&showempty=0&page=1&num=100&order=time&shorturl="
+            + enc(surlNo1) + "&root=\(root ? 1 : 0)&view_mode=1&channel=chunlei&web=1&bdstoken=" + BaiduSign.md5Hex(bduss) + "&clienttype=0"
+        if !root { u += "&dir=" + enc(dir) }
+        var ck = cookie
+        if !randsk.isEmpty { ck += "; BDCLND=" + randsk }
+        let r = try httpCk("GET", u, ua: UA_WEB, referer: "https://pan.baidu.com/", timeout: 20, cookieOverride: ck)
+        guard let j = jdict(r.body) else { throw IOException("分享列表解析失败") }
+        let ec = i(j, "errno", -1)
+        if ec != 0 { throw IOException("分享列表失败 (errno \(ec))") }
+        var out: [ShareFile] = []
+        if let arr = jarr(j["list"]) {
+            for it in arr {
+                guard let o = jdict(it) else { continue }
+                out.append(ShareFile(name: s(o, "server_filename"), size: l(o, "size", 0),
+                                     isDir: s(o, "isdir") == "1", fsId: l(o, "fs_id", 0), path: s(o, "path")))
+            }
+        }
+        return out
+    }
+
+    /// 转存：share/transfer（sekey=randsk URL 解码后传；ondup=newcopy）→ extra.list（每项 to/to_fs_id/from_fs_id）
+    static func shareTransfer(_ shareid: String, _ shareUk: String, _ randskDecoded: String, _ fsidListJson: String, _ savePath: String) throws -> [[String: Any]] {
+        apiThrottle()
+        let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
+        let u = "https://pan.baidu.com/share/transfer?shareid=\(shareid)&from=\(shareUk)&sekey=" + enc(randskDecoded)
+            + "&ondup=newcopy&channel=chunlei&web=1&app_id=250528&bdstoken=" + BaiduSign.md5Hex(bduss) + "&clienttype=0"
+        let r = try http("POST", u, ua: UA_WEB, referer: "https://pan.baidu.com/",
+                         postBody: "fsidlist=" + enc(fsidListJson) + "&path=" + enc(savePath), timeout: 20)
+        guard let j = jdict(r.body) else { throw IOException("转存响应异常") }
+        let ec = i(j, "errno", -1)
+        if ec != 0 {
+            let m = s(j, "show_msg")
+            throw IOException("转存失败 (errno \(ec)" + (m.isEmpty ? "" : "：\(m)") + ")")
+        }
+        guard let extra = jdict(j["extra"]), let arr = jarr(extra["list"]) else { return [] }
+        return arr.compactMap { jdict($0) }
+    }
+
+    /// 建目录（幂等：已存在等错误忽略）
+    static func ensureDir(_ path: String) {
+        do {
+            apiThrottle()
+            let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
+            let u = "https://pan.baidu.com/api/create?a=commit&bdstoken=" + BaiduSign.md5Hex(bduss)
+                + "&channel=chunlei&web=1&app_id=250528&clienttype=0"
+            _ = try http("POST", u, ua: UA_WEB, referer: "https://pan.baidu.com/",
+                         postBody: "path=" + enc(path) + "&isdir=1&block_list=" + enc("[]"), timeout: 20)
+        } catch { }
+    }
+
     /// 网盘配额 → (used, total)
     static func getQuota() throws -> [Int64] {
         apiThrottle()

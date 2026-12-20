@@ -3,6 +3,7 @@ import SwiftUI
 /// 我的页（复刻安卓 pageMine：头像/空间卡/资产卡/领取加速券/账号状态/设置/检查更新/关于/退出登录）
 struct MinePage: View {
     @ObservedObject var M = AppModel.shared
+    @State private var assetsExpanded = false   // 1.2.21: 我的资产默认折叠
 
     var body: some View {
         ScrollView {
@@ -150,6 +151,15 @@ struct MinePage: View {
                     .foregroundColor(C.textSub)
                     .padding(.top, 8)
                     .padding(.bottom, 4)
+            } else if !assetsExpanded {
+                // 1.2.21: 默认折叠——点开才显示明细
+                Text("查看全部 \(valid.count) 项资产 ▾")
+                    .font(.system(size: 13))
+                    .foregroundColor(C.link)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
+                    .contentShape(Rectangle())
+                    .onTapGesture { assetsExpanded = true }
             } else {
                 let df = DateFormatter()
                 let _ = df.setup("yyyy-MM-dd")
@@ -182,6 +192,12 @@ struct MinePage: View {
                     .padding(.top, 7)
                     .padding(.bottom, 3)
                 }
+                Text("收起 ▴")
+                    .font(.system(size: 13))
+                    .foregroundColor(C.link)
+                    .padding(.top, 8)
+                    .contentShape(Rectangle())
+                    .onTapGesture { assetsExpanded = false }
             }
         }
         .padding(.horizontal, 18)

@@ -268,6 +268,13 @@ struct TransferPage: View {
         return String(format: "%.1f MB/s", Double(bps) / 1048576.0)
     }
 
+    /// 1.2.21: 剩余时间（秒）→「45 秒 / 12 分 / 1 小时 5 分」
+    private func fmtEta(_ sec: Int64) -> String {
+        if sec < 60 { return "\(max(1, sec)) 秒" }
+        if sec < 3600 { return "\(sec / 60) 分" }
+        return "\(sec / 3600) 小时 \((sec % 3600) / 60) 分"
+    }
+
     /// 路线胶囊（有底色小标签）：多媒体=青绿 通用=紫 PCDN=橙 普通=灰（只在下载中显示，完成行不显示）
     private func routePill(_ r: String) -> some View {
         let c: Color = r == TaskManager.ROUTE_FAST ? Color(hex: 0x00A88F)
@@ -293,7 +300,11 @@ struct TransferPage: View {
         var progText = ""
         if running || paused {
             progText = Fmt.sizeB(t.done) + "/" + Fmt.sizeB(t.size)
-            if st == BFTask.DOWNLOADING && t.speed > 0 { progText += "   " + fmtSpeed(t.speed) }
+            if st == BFTask.DOWNLOADING && t.speed > 0 {
+                progText += "   " + fmtSpeed(t.speed)
+                let remain = t.size - t.done
+                if remain > 0 { progText += " · 剩 " + fmtEta(remain / t.speed) }   // 1.2.21: 预计剩余时间
+            }
             if !t.note.isEmpty { progText += "   · " + t.note }
             if paused { progText = "已暂停   " + progText }
         }
