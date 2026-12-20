@@ -538,6 +538,80 @@ enum BaiduApi {
         return [s(j, "timestamp"), token]
     }
 
+    /// 下载提速特权查询（官方 priviledge?method=querydownload，试用/券混合队列）
+    /// → (count, priviledge_id, source_type, duration)；无可用返回 nil
+    static func queryDownloadPrivilege() throws -> (Int, String, String, Int)? {
+        apiThrottle()
+        let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
+        let u = "https://pan.baidu.com/rest/2.0/membership/priviledge?method=querydownload&need_speeding_up=1&app_id=250528&clienttype=1&bdstoken="
+            + BaiduSign.md5Hex(bduss)
+        let r = try http("POST", u, ua: BaiduSign.appUa(), referer: "https://pan.baidu.com/disk/main", postBody: "", timeout: 20)
+        guard let j = jdict(r.body) else { throw IOException("加速特权查询异常 (HTTP \(r.code))") }
+        guard let np = jdict(j["next_priviledge"]), i(j, "count", 0) > 0 else { return nil }
+        return (i(j, "count", 0), s(np, "priviledge_id"), s(np, "source_type"), i(np, "duration", 0))
+    }
+
+    /// 消费下载提速特权（type=source_type：10=游戏券 16=看广告试用）→ speed_ret.duration（秒）。
+    /// ⚠ freqctrl consume 只认游戏券额度，对广告试用券返回 200 但既不扣券也不开窗（假加速）——统一走本链。
+    static func consumePrivilege(_ id: String, _ type: String) throws -> Int {
+        apiThrottle()
+        let bduss = BaiduSign.cookieVal(cookie, "BDUSS")
+        let u = "https://pan.baidu.com/rest/2.0/membership/priviledge?method=consume&type=\(type)&priviledge_id=\(id)&app_id=250528&clienttype=1&bdstoken="
+            + BaiduSign.md5Hex(bduss)
+        let r = try http("POST", u, ua: BaiduSign.appUa(), referer: "https://pan.baidu.com/disk/main", postBody: "", timeout: 20)
+        guard let j = jdict(r.body) else { throw IOException("使用响应异常 (HTTP \(r.code))") }
+        guard let sr = jdict(j["speed_ret"]) else {
+            let ec = i(j, "error_code", -1)
+            let m = s(j, "error_msg")
+            throw IOException("使用失败 (\(ec))" + (m.isEmpty ? "" : "：\(m)"))
+        }
+        return i(sr, "duration", 0)
+    }
+
+    // ===== 每日免费试用（看广告试用自领：pcs/adv 自签，见交接 §10~§12）=====
+    // 签名 s = <ts>:md5(adVideoSK + ts + adVideoPosId)（BDNCAdVideoBaseRequest.requestSign 逆出）
+    // 不加 apiThrottle：调用方以 350~400ms 间隔连打（上一会话实测安全）
+    static let TRIAL_SIDS: [Int] = [10035, 10047, 10048, 10050]
+    static let TRIAL_NAMES = ["30秒试用", "60秒试用", "60秒试用", "10秒下载券"]
+    static let TRIAL_DURS: [Int] = [30, 60, 60, 10]
+    private static let ADV_SK = "lo1ax90tsjipbg182sgszfvxzam6zkjx"
+    private static let ADV_POS = "1551078200896"
+    private static let ADV_UA = "netdisk;13.40.0;iPhone14ProMax;iOS-16.2;JSbridge4.4.0;jointBridge;1.1.0;"
+    private static let ADV_TPL = "/rest/2.0/pcs/adv?m=config&ov=16.2&idfa=00000000-0000-0000-0000-000000000000&proid=35&ct=2&mod=iPhone14ProMax&zid=dxDYsH_rwcF9bhCQ5Dn16R5Bt4tgSCYb12W6s09bBQvm2KbeyDKdL5pL17MgefdLWLlzAbuvBTq_K0fQvAzzCSw&cuid=F6006EDFEC05ACCA3D8498E6041FE10EC2671E561FLLSBKJTSN&d=iphone&ver=13.40.0&s=0%3A0&ot=1&ext=%5B%0A%20%20%7B%0A%20%20%20%20%22k%22%20%3A%20%22screen_direction%22%2C%0A%20%20%20%20%22v%22%20%3A%200%0A%20%20%7D%2C%0A%20%20%7B%0A%20%20%20%20%22k%22%20%3A%20%22idfa_md5%22%2C%0A%20%20%20%20%22v%22%20%3A%20%229f89c84a559f573636a47ff8daed0d33%22%0A%20%20%7D%0A%5D&ua=netdisk%3B13.40.0%3BiPhone14ProMax%3Bios-iphone%3B16.2%3Bzh_CN&nt=1&pid=1551078200896&uk="
+    private static var advUk = ""
+
+    private static func advUrl(_ method: String, _ extraQuery: String = "") throws -> String {
+        if advUk.isEmpty {
+            apiThrottle()
+            let r = try http("GET", "https://pan.baidu.com/api/gettemplatevariable?fields=%5B%22uk%22%5D",
+                             ua: UA_WEB, referer: "https://pan.baidu.com/", timeout: 20)
+            if let j = jdict(r.body), let res = jdict(j["result"]) { advUk = s(res, "uk") }
+            if advUk.isEmpty { throw IOException("取 uk 失败") }
+        }
+        let ts = Int64(Date().timeIntervalSince1970)
+        let sign = "\(ts):" + md5Hex(ADV_SK + String(ts) + ADV_POS)
+        var p = ADV_TPL.replacingOccurrences(of: "[&?]s=[^&]+", with: "&s=" + enc(sign), options: .regularExpression)
+        p = p.replacingOccurrences(of: "[?&]m=[a-z]+", with: "?m=" + method, options: .regularExpression)
+        return "https://pan.baidu.com" + p + extraQuery
+    }
+
+    /// 每日试用剩余资格（GET pcs/adv?m=leftover&sid=）→ (remain, received)
+    static func advLeftover(_ sid: Int) throws -> (Int, Int) {
+        let r = try http("GET", try advUrl("leftover", "&sid=\(sid)"), ua: ADV_UA,
+                         referer: "https://pan.baidu.com/", timeout: 20)
+        guard let j = jdict(r.body), let tc = jdict(j["task_count"]) else { throw IOException("试用额度解析失败") }
+        return (i(tc, "remain_step_cnt", 0), i(tc, "received_step_cnt", 0))
+    }
+
+    /// 领取一次试用（自造 ad JSON 打 POST pcs/adv?m=callback）→ err_code（0=成功，31402=今日超限）
+    static func advCallback(_ sid: Int) throws -> Int {
+        let ad = "[{\"da_type\":103,\"da_ext1\":0,\"origin_time\":\(Int64(Date().timeIntervalSince1970 * 1000))}]"
+        let r = try http("POST", try advUrl("callback"), ua: ADV_UA, referer: "https://pan.baidu.com/",
+                         postBody: "sid=\(sid)&ad=" + enc(ad), timeout: 20)
+        guard let j = jdict(r.body) else { throw IOException("试用领取响应异常 (HTTP \(r.code))") }
+        return i(j, "err_code", -1)
+    }
+
     /// 网盘配额 → (used, total)
     static func getQuota() throws -> [Int64] {
         apiThrottle()

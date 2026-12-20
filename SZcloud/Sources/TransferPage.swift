@@ -55,6 +55,17 @@ struct TransferPage: View {
         }
     }
 
+    private var totalSpeed: Int64 {
+        allTasks.filter { $0.status == BFTask.DOWNLOADING }.reduce(0) { $0 + $1.speed }
+    }
+
+    /// 左上角标题：有进行中任务时「下载中 <总速度>」（官方 App 传输页同款）
+    private var titleText: String {
+        guard hasActive else { return "传输列表" }
+        let sp = totalSpeed
+        return sp > 0 ? "下载中 " + fmtSpeed(sp) : "下载中..."
+    }
+
     private var rows: [Row] {
         let all = allTasks.reversed()
         var out: [Row] = []
@@ -111,7 +122,7 @@ struct TransferPage: View {
                 .padding(.horizontal, 12)
             } else {
                 HStack(spacing: 0) {
-                    Text(hasActive ? "下载中..." : "传输列表")
+                    Text(titleText)
                         .font(.system(size: 20, weight: .bold))
                         .foregroundColor(C.textMain)
                     Spacer()
@@ -471,7 +482,7 @@ struct TransferPage: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(left > 0 ? C.teal : C.textMain)
                     Spacer()
-                    if left <= 0 {
+                    if left <= 0 && hasActive {
                         Text("用券加速")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundColor(.white)
@@ -480,7 +491,7 @@ struct TransferPage: View {
                             .background(C.link)
                             .cornerRadius(24)
                             .contentShape(Rectangle())
-                            .onTapGesture { M.sheet = .boostPicker }
+                            .onTapGesture { M.showBoostDialog() }
                     }
                 }
                 .padding(.horizontal, 16)

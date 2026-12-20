@@ -61,6 +61,9 @@ struct MinePage: View {
                 couponRow
 
                 Hairline().padding(.leading, 50)
+                trialRow
+
+                Hairline().padding(.leading, 50)
                 riskRow
                 Hairline().padding(.leading, 50)
                 settingsRow
@@ -206,6 +209,25 @@ struct MinePage: View {
         .onTapGesture { M.showCouponDialog() }
     }
 
+    private var trialRow: some View {
+        HStack(spacing: 0) {
+            Icon(name: "ic_v_transfer", size: 20, tint: Color(hex: 0xFF9800))
+            Text("每日免费试用")
+                .font(.system(size: 15))
+                .foregroundColor(C.textMain)
+                .padding(.leading, 12)
+            Spacer()
+            Text(M.trialStatusText)
+                .font(.system(size: 13))
+                .foregroundColor(Color(hex: M.trialStatusColor))
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 14)
+        .frame(height: 52)
+        .contentShape(Rectangle())
+        .onTapGesture { M.showTrialDialog() }
+    }
+
     private var riskColor: Color {
         switch M.mineRiskCode {
         case "ok": return C.teal
@@ -213,9 +235,7 @@ struct MinePage: View {
         case "invalid", "banned": return C.redErr
         default: return C.textSub
         }
-    }
-
-    private var riskRow: some View {
+    }    private var riskRow: some View {
         HStack(spacing: 0) {
             Icon(name: "ic_v_check", size: 20, tint: C.teal)
             Text("账号状态")

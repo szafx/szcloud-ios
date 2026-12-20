@@ -27,6 +27,7 @@ struct SheetBody: View {
         switch kind {
         case .settings: SettingsSheet()
         case .coupon: CouponSheet()
+        case .trial: TrialSheet()
         case .playChoose(let f): PlayChooseSheet(f: f)
         case .sortSheet: SortSheet()
         case .filterSheet: FilterSheet()
@@ -189,6 +190,93 @@ struct CouponSheet: View {
             M.couponAction("/coupon/stop", "已停止领取")
         } else {
             M.couponAction("/coupon/start", "已开始领取，完成后自动放入「我的资产」")
+        }
+    }
+}
+
+// MARK: - 每日免费试用弹层（pcs/adv leftover + callback 一键领取）
+
+struct TrialSheet: View {
+    @ObservedObject var M = AppModel.shared
+    @State private var busy = false
+
+    private var total: Int { M.trialRemains.filter { $0 > 0 }.reduce(0, +) }
+
+    private var sumText: String {
+        if !M.trialSheetOk { return "查询失败" }
+        return total > 0 ? "今日可领 \(total) 次" : "今日已领完"
+    }
+
+    private var sumColor: Color {
+        if !M.trialSheetOk { return C.textSub }
+        return total > 0 ? C.link : C.teal
+    }
+
+    private func cntText(_ i: Int) -> String {
+        let r = i < M.trialRemains.count ? M.trialRemains[i] : -1
+        if r > 0 { return "剩 \(r) 次" }
+        return r == 0 ? "已领完" : "—"
+    }
+
+    private func cntColor(_ i: Int) -> Color {
+        let r = i < M.trialRemains.count ? M.trialRemains[i] : -1
+        return r > 0 ? C.link : C.textSub
+    }
+
+    var body: some View {
+        SheetChrome(title: "每日免费试用", onClose: { M.sheet = nil }) {
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    Text("今日试用资格")
+                        .font(.system(size: 14))
+                        .foregroundColor(C.textMain)
+                    Spacer()
+                    Text(sumText)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(sumColor)
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+                Hairline()
+                VStack(spacing: 0) {
+                    ForEach(Array(BaiduApi.TRIAL_SIDS.enumerated()), id: \.offset) { i, _ in
+                        HStack(spacing: 0) {
+                            Text(BaiduApi.TRIAL_NAMES[i])
+                                .font(.system(size: 14))
+                                .foregroundColor(C.textMain)
+                            Spacer()
+                            Text(cntText(i))
+                                .font(.system(size: 13))
+                                .foregroundColor(cntColor(i))
+                        }
+                        .padding(.vertical, 8)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 4)
+                Text("· 领取后自动放入「我的资产」，传输页点「用券加速」即可生效\n· 每日 0 点刷新，每项每日有限次数，先领先得")
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(hex: 0x8A94A6))
+                    .lineSpacing(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+                if total > 0 {
+                    PrimaryButton(title: busy ? "领取中…" : "一键领取全部（\(total) 次）", disabled: busy) {
+                        busy = true
+                        M.claimDailyTrials(M.trialRemains)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 18)
+                } else {
+                    LightButton(title: "今日已领完") { }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                        .padding(.bottom, 18)
+                }
+            }
         }
     }
 }
@@ -682,45 +770,69 @@ struct UploadModeDialog: View {
 struct BoostPickerDialog: View {
     @ObservedObject var M = AppModel.shared
 
+    private var active: Bool { M.hasActiveTasks() }
+
     var body: some View {
-        ZStack {
+        ZStack(alignment: .bottom) {
             Color.black.opacity(0.35).ignoresSafeArea()
+                .onTapGesture { M.sheet = nil }
             VStack(spacing: 0) {
-                Text("使用极速下载券")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(C.textMain)
-                    .padding(.top, 22)
-                VStack(spacing: 0) {
-                    ForEach(M.boostTickets, id: \.name) { a in
-                        Text(a.name)
-                            .font(.system(size: 15))
-                            .foregroundColor(C.textMain)
+                SheetChrome(title: "用券加速", onClose: { M.sheet = nil }) {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 0) {
+                            Text("下一张加速券")
+                                .font(.system(size: 14))
+                                .foregroundColor(C.textMain)
+                            Spacer()
+                            Text(M.boostNextName.isEmpty ? "—" : M.boostNextName)
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(C.link)
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.top, 6)
+                        .padding(.bottom, 10)
+                        Hairline()
+                        Text(M.boostNextCount > 0 ? "共 \(M.boostNextCount) 张加速特权可用（按到期顺序使用）" : "")
+                            .font(.system(size: 12))
+                            .foregroundColor(C.textSub)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 22)
-                            .frame(height: 48)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
+                            .padding(.horizontal, 18)
+                            .padding(.top, 10)
+                        Text("· 按到期顺序使用最先过期的一张\n· 使用后立即开启极速下载，传输页显示剩余时间\n· 建议在下载进行中使用，避免空转浪费")
+                            .font(.system(size: 13))
+                            .foregroundColor(Color(hex: 0x8A94A6))
+                            .lineSpacing(4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18)
+                            .padding(.top, 6)
+                        if !active {
+                            Text("⚠ 当前没有进行中的下载任务，请先开始下载后再使用")
+                                .font(.system(size: 12))
+                                .foregroundColor(C.orange)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 18)
+                                .padding(.top, 8)
+                            LightButton(title: "开始下载后可用") { }
+                                .padding(.horizontal, 16)
+                                .padding(.top, 12)
+                                .padding(.bottom, 18)
+                        } else {
+                            PrimaryButton(title: "立即使用") {
                                 M.sheet = nil
-                                M.useSpeedTicket(a.name)
+                                M.doConsumeSpeedTicket(M.boostNextName)
                             }
-                        if a.name != M.boostTickets.last?.name {
-                            Hairline().padding(.leading, 22)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 12)
+                            .padding(.bottom, 18)
                         }
                     }
                 }
-                .padding(.top, 10)
-                Hairline()
-                Text("取消")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(C.link)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .contentShape(Rectangle())
-                    .onTapGesture { M.sheet = nil }
             }
-            .frame(width: 300)
-            .background(Color.white)
-            .cornerRadius(14)
+            .background(
+                RoundedCornerShape(radius: 16, corners: [.topLeft, .topRight])
+                    .fill(Color.white)
+                    .ignoresSafeArea(edges: .bottom)
+            )
         }
     }
 }

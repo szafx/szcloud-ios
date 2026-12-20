@@ -88,11 +88,20 @@ final class AppModel: ObservableObject {
     @Published var couponRemain: Int64 = 0
     @Published var couponErr: String? = nil
     @Published var couponStatusAt: TimeInterval = 0
+    // 每日免费试用（我的页：pcs/adv leftover + callback 一键领取）
+    @Published var trialStatusText: String = "—"
+    @Published var trialStatusColor: UInt32 = 0xA2ABBD
+    @Published var trialRemains: [Int] = []
+    @Published var trialSheetOk = false
+    var trialStatusAt: TimeInterval = 0
     @Published var lastRiskCheck: TimeInterval = 0
     @Published var loggedIn: Bool = !BaiduApi.cookie.isEmpty
 
     // 加速券（传输页底部条）
     @Published var boostTickets: [BaiduApi.Asset] = []
+    @Published var boostNextName: String = ""
+    @Published var boostNextDur: Int = 0
+    @Published var boostNextCount: Int = 0
     var boostTicketsAt: TimeInterval = 0
     var boostBarCache = ""
 
@@ -679,6 +688,7 @@ final class AppModel: ObservableObject {
         if Date().timeIntervalSince1970 - lastRiskCheck > 15 { checkAccountAsync(false) }
         ensureCouponBound()
         maybeRefreshCouponStatus()
+        maybeRefreshTrialStatus()
         if mineLoading || Date().timeIntervalSince1970 - mineAt < AppModel.MINE_TTL { return }
         mineLoading = true
         DispatchQueue.global().async {
@@ -736,35 +746,54 @@ final class AppModel: ObservableObject {
     }
 
     func useSpeedTicket(_ name: String) {
+        if !hasActiveTasks() {
+            alert = AlertKind(title: "请先开始下载",
+                              message: "当前没有进行中的下载任务。\n加速券请在下载进行中使用，避免时间空转浪费。",
+                              confirm: "好", cancel: nil, onConfirm: nil)
+            return
+        }
         alert = AlertKind(title: "使用" + name,
                           message: "确定使用「\(name)」？\n使用后立即开启极速下载提速，传输页会显示剩余时间。",
                           confirm: "使用", cancel: "取消", onConfirm: { [weak self] in
-            guard let self = self else { return }
-            DispatchQueue.global().async {
-                do {
-                    _ = try BaiduApi.consumeSpeedTicket()
-                    let durMs = AppModel.ticketDurationMs(name)
-                    DispatchQueue.main.async {
-                        Prefs.boostUntil = Int64(Date().timeIntervalSince1970 * 1000) + durMs
-                        self.boostBarCache = ""
-                        self.showToast("已使用「\(name)」，提速已开启")
-                        TaskManager.shared.boostRefresh()   // 清直链缓存 + 当前任务重取链（csl=80 → csl=0）
-                        DispatchQueue.global().async {
-                            if let a2 = try? BaiduApi.getAssets() {
-                                DispatchQueue.main.async {
-                                    self.mineAssets = a2
-                                    self.mineAt = Date().timeIntervalSince1970
-                                    self.saveMineCache()
-                                    self.syncBoostTicketsFromAssets(a2)
-                                }
+            self?.doConsumeSpeedTicket(name)
+        })
+    }
+
+    /// 是否已有进行中的下载任务（用券加速前置条件：只在下载时可用，避免窗口空转浪费）
+    func hasActiveTasks() -> Bool {
+        TaskManager.shared.list().contains {
+            $0.status == BFTask.QUEUED || $0.status == BFTask.PREPARING || $0.status == BFTask.DOWNLOADING
+        }
+    }
+
+    /// 使用加速券（已确认后调用）：官方 priviledge 链 querydownload → consume(type=source_type) → boostUntil
+    func doConsumeSpeedTicket(_ name: String) {
+        DispatchQueue.global().async {
+            do {
+                // （freqctrl consume 只认游戏券额度，对广告试用券 200 但不扣券也不开窗）
+                guard let p = try BaiduApi.queryDownloadPrivilege() else { throw IOException("没有可用的加速特权") }
+                let durSec = try BaiduApi.consumePrivilege(p.1, p.2)
+                let durMs: Int64 = durSec > 0 ? Int64(durSec) * 1000 : AppModel.ticketDurationMs(name)
+                DispatchQueue.main.async {
+                    Prefs.boostUntil = Int64(Date().timeIntervalSince1970 * 1000) + durMs
+                    self.boostBarCache = ""
+                    self.showToast("已使用「\(name)」，提速已开启")
+                    TaskManager.shared.boostRefresh()   // 清直链缓存 + 当前任务重取链（csl=80 → csl=0）
+                    DispatchQueue.global().async {
+                        if let a2 = try? BaiduApi.getAssets() {
+                            DispatchQueue.main.async {
+                                self.mineAssets = a2
+                                self.mineAt = Date().timeIntervalSince1970
+                                self.saveMineCache()
+                                self.syncBoostTicketsFromAssets(a2)
                             }
                         }
                     }
-                } catch {
-                    self.showToast((error as? IOException)?.message ?? "使用失败")
                 }
+            } catch {
+                self.showToast((error as? IOException)?.message ?? "使用失败")
             }
-        })
+        }
     }
 
     // ---------- 账号状态 ----------
@@ -883,7 +912,102 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // ---------- 每日免费试用（pcs/adv leftover + callback 一键领取） ----------
+
+    func maybeRefreshTrialStatus() {
+        if BaiduApi.cookie.isEmpty { return }
+        if Date().timeIntervalSince1970 - trialStatusAt < 60 { return }
+        trialStatusAt = Date().timeIntervalSince1970
+        DispatchQueue.global().async {
+            var total = 0
+            var ok = false
+            for sid in BaiduApi.TRIAL_SIDS {
+                if let r = try? BaiduApi.advLeftover(sid) { total += r.0; ok = true }
+                Thread.sleep(forTimeInterval: 0.35)
+            }
+            if !ok { self.trialStatusAt = 0; return }
+            DispatchQueue.main.async {
+                self.trialStatusText = total > 0 ? "可领 \(total) 次" : "今日已领完"
+                self.trialStatusColor = total > 0 ? 0x2689FF : 0x00A88F
+            }
+        }
+    }
+
+    func showTrialDialog() {
+        DispatchQueue.global().async {
+            var remains = [Int](repeating: -1, count: BaiduApi.TRIAL_SIDS.count)
+            var ok = false
+            for (k, sid) in BaiduApi.TRIAL_SIDS.enumerated() {
+                if let r = try? BaiduApi.advLeftover(sid) { remains[k] = r.0; ok = true }
+                Thread.sleep(forTimeInterval: 0.35)
+            }
+            DispatchQueue.main.async {
+                self.trialRemains = remains
+                self.trialSheetOk = ok
+                self.sheet = .trial
+            }
+        }
+    }
+
+    func claimDailyTrials(_ remains: [Int]) {
+        DispatchQueue.global().async {
+            var got = 0
+            for (k, sid) in BaiduApi.TRIAL_SIDS.enumerated() {
+                let n = (k < remains.count && remains[k] > 0) ? remains[k] : 0
+                var j = 0
+                while j < n {
+                    let ec = (try? BaiduApi.advCallback(sid)) ?? -1
+                    if ec != 0 { break }
+                    got += 1
+                    j += 1
+                    Thread.sleep(forTimeInterval: 0.4)
+                }
+            }
+            var assets: [BaiduApi.Asset]? = nil
+            if got > 0 { assets = try? BaiduApi.getAssets() }
+            DispatchQueue.main.async {
+                self.sheet = nil
+                if got > 0 {
+                    self.showToast("已领取 \(got) 次试用，已放入「我的资产」")
+                    if let a = assets {
+                        self.mineAssets = a
+                        self.mineAt = Date().timeIntervalSince1970
+                        self.saveMineCache()
+                        self.syncBoostTicketsFromAssets(a)
+                    }
+                    self.trialStatusAt = 0
+                    self.maybeRefreshTrialStatus()
+                } else {
+                    self.showToast("没有可领取的试用（可能今日已领完）")
+                }
+            }
+        }
+    }
+
     // ---------- 加速条（传输页） ----------
+
+    /// 传输页「用券加速」→ 查下一张加速特权（querydownload 按过期顺序出队）→ 底部弹层。
+    /// ⚠ 不能按名字选券：服务器只按过期顺序给 next_priviledge（选 30 秒可能实际扣 5 秒券）——弹层显示服务端返回的。
+    func showBoostDialog() {
+        DispatchQueue.global().async {
+            do {
+                if let p = try BaiduApi.queryDownloadPrivilege() {
+                    let dur = p.3
+                    let nm = dur >= 60 ? "极速下载券（\(dur / 60)分钟）" : "极速下载券（\(dur)秒）"
+                    DispatchQueue.main.async {
+                        self.boostNextName = nm
+                        self.boostNextDur = dur
+                        self.boostNextCount = p.0
+                        self.sheet = .boostPicker
+                    }
+                } else {
+                    DispatchQueue.main.async { self.showToast("没有可用的加速特权") }
+                }
+            } catch {
+                self.showToast("查询失败")
+            }
+        }
+    }
 
     func maybeRefreshBoostTickets() {
         if BaiduApi.cookie.isEmpty { return }

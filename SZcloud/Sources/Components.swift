@@ -38,6 +38,7 @@ enum SheetKind: Identifiable {
     case dirPicker(opera: String, items: [BFile])
     case clearTasks(ids: [String]?)
     case boostPicker
+    case trial
 
     var id: String {
         switch self {
@@ -51,6 +52,7 @@ enum SheetKind: Identifiable {
         case .dirPicker(let op, _): return "dirPicker-\(op)"
         case .clearTasks: return "clearTasks"
         case .boostPicker: return "boostPicker"
+        case .trial: return "trial"
         }
     }
 }
