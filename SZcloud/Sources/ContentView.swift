@@ -678,7 +678,7 @@ struct ShareLayer: View {
     private func shareRow(_ f: BaiduApi.ShareFile) -> some View {
         let picked = M.sharePicked[f.fsId] != nil
         return HStack(spacing: 0) {
-            Icon(name: FileIcons.listIcon(name: f.name), size: 34)
+            Icon(name: f.isDir ? "ic_ft_folder" : FileIcons.listIcon(name: f.name), size: 34)
             VStack(alignment: .leading, spacing: 2) {
                 Text(f.name)
                     .font(.system(size: 14.5))
