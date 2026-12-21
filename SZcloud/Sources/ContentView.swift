@@ -168,7 +168,39 @@ struct AlertLayer: View {
                                 .padding(.horizontal, 22)
                         }
                         Hairline().padding(.top, 18)
-                        if let cancel = a.cancel {
+                        if let extra = a.extra {
+                            // 1.2.24: 三按钮弹窗（取消 | 确认 | 第三按钮，解压弹窗同款白卡）
+                            HStack(spacing: 0) {
+                                if let cancel = a.cancel {
+                                    Text(cancel)
+                                        .font(.system(size: 15))
+                                        .foregroundColor(Color(hex: 0x5A6474))
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 44)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { M.alert = nil }
+                                    Rectangle().fill(Color(hex: 0xE3E7EE)).frame(width: 0.5, height: 22)
+                                }
+                                Text(a.confirm)
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundColor(C.link)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { confirm(a) }
+                                Rectangle().fill(Color(hex: 0xE3E7EE)).frame(width: 0.5, height: 22)
+                                Text(extra)
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundColor(C.link)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        M.alert = nil
+                                        a.onExtra?()
+                                    }
+                            }
+                        } else if let cancel = a.cancel {
                             HStack(spacing: 0) {
                                 Text(cancel)
                                     .font(.system(size: 15))

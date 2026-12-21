@@ -518,12 +518,42 @@ final class AppModel: ObservableObject {
 
     // ---------- 下载/播放入口 ----------
 
+    /// 1.2.24: 下载前查本地下载目录是否已有同名文件
+    func localDupExists(_ name: String) -> Bool {
+        let p = TaskManager.shared.downloadDir().appendingPathComponent(TaskManager.safeName(name)).path
+        return FileManager.default.fileExists(atPath: p)
+    }
+
+    /// 1.2.24: 「文件本地已存在」弹窗（解压弹窗同款白卡）：取消 / 重新下载 / 跳转本地
+    func confirmLocalDup(_ name: String, onProceed: @escaping () -> Void) {
+        alert = AlertKind(title: "文件本地已存在",
+                          message: "「\(name)」已存在于本地下载目录。\n是否重新下载，还是跳转到本地文件？",
+                          confirm: "重新下载", cancel: "取消",
+                          onConfirm: onProceed,
+                          extra: "跳转本地",
+                          onExtra: {
+            let m = AppModel.shared
+            m.localSearchShown = false
+            m.localSearchQuery = ""
+            m.localCur = TaskManager.shared.downloadDir()
+            m.switchTab(2)
+        })
+    }
+
     func enqueueDownload(_ f: BFile) {
         if BaiduApi.cookie.isEmpty {
             showToast("请先设置 Cookie")
             sheet = .settings
             return
         }
+        if localDupExists(f.name) {   // 1.2.24: 本地已存在 → 弹窗询问
+            confirmLocalDup(f.name) { self.enqueueDownloadNow(f) }
+            return
+        }
+        enqueueDownloadNow(f)
+    }
+
+    private func enqueueDownloadNow(_ f: BFile) {
         TaskManager.shared.add(f.path, f.name, f.size, f.fsId)
         showToast("已加入下载队列：" + f.name)
         switchTab(1)
@@ -542,7 +572,17 @@ final class AppModel: ObservableObject {
                 if f.isDir { dirs.append(f.path) } else { files.append(f) }
             }
         }
+        // 1.2.24: 本地已存在 → 弹窗（取消 / 重新下载 / 跳转本地）
+        if let dup = files.first(where: { localDupExists($0.name) }) {
+            exitSelMode()
+            confirmLocalDup(dup.name) { self.doBatchDownloadNow(files, dirs) }
+            return
+        }
         exitSelMode()
+        doBatchDownloadNow(files, dirs)
+    }
+
+    private func doBatchDownloadNow(_ files: [BFile], _ dirs: [String]) {
         let tm = TaskManager.shared
         for f in files { _ = tm.add(f.path, f.name, f.size, f.fsId) }
         if !files.isEmpty {

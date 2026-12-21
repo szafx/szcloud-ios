@@ -25,6 +25,8 @@ struct AlertKind: Identifiable {
     var cancel: String? = nil
     var onConfirm: (() -> Void)? = nil
     var onConfirmInput: ((String) -> Void)? = nil
+    var extra: String? = nil            // 1.2.24: 第三按钮（如「跳转本地」）
+    var onExtra: (() -> Void)? = nil
 }
 
 enum SheetKind: Identifiable {
