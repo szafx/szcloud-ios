@@ -99,7 +99,7 @@ struct OpButton: View {
 
     var body: some View {
         VStack(spacing: 2) {
-            Icon(name: icon, size: 24)
+            Icon(name: icon, size: 24, tint: C.textMid)
             Text(label)
                 .font(.system(size: 11))
                 .foregroundColor(C.textMid)
@@ -180,7 +180,7 @@ struct AnchoredMenu: View {
             ForEach(0..<items.count, id: \.self) { i in
                 HStack(spacing: 0) {
                     if let icons = icons, i < icons.count {
-                        Icon(name: icons[i], size: 18)
+                        Icon(name: icons[i], size: 18, tint: C.textMid)
                         Text(items[i])
                             .font(.system(size: 14))
                             .foregroundColor(i == checkedIndex ? C.link : C.textMain)

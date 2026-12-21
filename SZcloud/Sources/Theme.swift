@@ -67,7 +67,7 @@ enum C {
     static let progressTrack = Color(hex: 0xE8ECF2)
     // 1.2.24: 多选操作栏（浅灰底+深界限线，与底部导航区分）
     static let barBg = Color(UIColor { tc in tc.userInterfaceStyle == .dark ? UIColor(hex: 0x1A1D22) : UIColor(hex: 0xF7F8FB) })
-    static let barBorder = Color(UIColor { tc in tc.userInterfaceStyle == .dark ? UIColor(hex: 0x3E4653) : UIColor(hex: 0xC5CCD8) })
+    static let barBorder = Color(UIColor { tc in tc.userInterfaceStyle == .dark ? UIColor(hex: 0x505B6D) : UIColor(hex: 0xA9B3C4) })
     // 1.2.24: 筛选胶囊（选中：浅色=深底白字 / 深色=亮底深字）
     static let chipSelBg = Color(UIColor { tc in tc.userInterfaceStyle == .dark ? UIColor(hex: 0xE8EBF1) : UIColor(hex: 0x030B1A) })
     static let chipSelFg = Color(UIColor { tc in tc.userInterfaceStyle == .dark ? UIColor(hex: 0x121418) : .white })

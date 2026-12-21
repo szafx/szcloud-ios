@@ -276,7 +276,7 @@ struct MinePage: View {
 
     private var settingsRow: some View {
         HStack(spacing: 0) {
-            Icon(name: "ic_v_settings", size: 20)
+            Icon(name: "ic_v_settings", size: 20, tint: C.textMid)
             Text("设置")
                 .font(.system(size: 15))
                 .foregroundColor(C.textMain)
@@ -295,7 +295,7 @@ struct MinePage: View {
 
     private var updateRow: some View {
         HStack(spacing: 0) {
-            Icon(name: "ic_v_refresh", size: 20)
+            Icon(name: "ic_v_refresh", size: 20, tint: C.textMid)
             Text("检查更新")
                 .font(.system(size: 15))
                 .foregroundColor(C.textMain)
@@ -318,7 +318,7 @@ struct MinePage: View {
 
     private var aboutRow: some View {
         HStack(spacing: 0) {
-            Icon(name: "ic_op_info", size: 20)
+            Icon(name: "ic_op_info", size: 20, tint: C.textMid)
             Text("关于 SZcloud")
                 .font(.system(size: 15))
                 .foregroundColor(C.textMain)
@@ -342,7 +342,7 @@ struct MinePage: View {
 
     private var logoutRow: some View {
         HStack(spacing: 0) {
-            Icon(name: "ic_op_delete", size: 20)
+            Icon(name: "ic_op_delete", size: 20, tint: C.red)
             Text("退出登录")
                 .font(.system(size: 15))
                 .foregroundColor(C.red)

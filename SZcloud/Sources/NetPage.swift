@@ -118,12 +118,12 @@ struct NetPage: View {
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(C.textMain)
                     Spacer()
-                    Icon(name: "ic_v_settings", size: 24)
+                    Icon(name: "ic_v_settings", size: 24, tint: C.textMid)
                         .frame(width: 40, height: 40)
                         .contentShape(Rectangle())
                         .onTapGesture { M.sheet = .settings }
                     HStack(spacing: 0) {
-                        Icon(name: "ic_v_transfer", size: 26)
+                        Icon(name: "ic_v_transfer", size: 26, tint: C.textMid)
                         if activeTasks > 0 {
                             Text("·\(activeTasks)")
                                 .font(.system(size: 10, weight: .bold))
@@ -133,7 +133,7 @@ struct NetPage: View {
                     .frame(width: 44, height: 40)
                     .contentShape(Rectangle())
                     .onTapGesture { M.switchTab(1) }
-                    Icon(name: "ic_dots", size: 28)
+                    Icon(name: "ic_dots", size: 28, tint: C.textMid)
                         .frame(width: 40, height: 40)
                         .contentShape(Rectangle())
                         .onTapGesture { showMoreMenu = true }
@@ -170,7 +170,7 @@ struct NetPage: View {
 
     private var crumbRow: some View {
         HStack(spacing: 0) {
-            Icon(name: "ic_v_back", size: 24)
+            Icon(name: "ic_v_back", size: 24, tint: C.textMid)
                 .frame(width: 36, height: 32)
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -198,7 +198,7 @@ struct NetPage: View {
 
     private var searchRow: some View {
         HStack(spacing: 0) {
-            Icon(name: "ic_search_fill", size: 18)
+            Icon(name: "ic_search_fill", size: 18, tint: C.textMid)
             TextField("搜索网盘文件", text: $M.searchQuery)
                 .font(.system(size: 14))
                 .foregroundColor(C.textMain)
@@ -242,7 +242,7 @@ struct NetPage: View {
                 Text(sortLabel)
                     .font(.system(size: 13))
                     .foregroundColor(C.textMid)
-                Icon(name: "ic_v_sort", size: 16)
+                Icon(name: "ic_v_sort", size: 16, tint: C.textMid)
             }
             .padding(.trailing, 4)
             .padding(.vertical, 6)
@@ -252,7 +252,7 @@ struct NetPage: View {
                 Text("筛选")
                     .font(.system(size: 13))
                     .foregroundColor(C.textMid)
-                Icon(name: "ic_v_funnel", size: 16)
+                Icon(name: "ic_v_funnel", size: 16, tint: C.textMid)
             }
             .padding(.trailing, 4)
             .padding(.vertical, 6)
@@ -260,7 +260,7 @@ struct NetPage: View {
             .contentShape(Rectangle())
             .onTapGesture { M.sheet = .filterSheet }
             Spacer()
-            Icon(name: M.gridMode ? "ic_v_list" : "ic_v_grid", size: 20)
+            Icon(name: M.gridMode ? "ic_v_list" : "ic_v_grid", size: 20, tint: C.textMid)
                 .frame(width: 34, height: 34)
                 .contentShape(Rectangle())
                 .onTapGesture { M.gridMode.toggle() }
@@ -292,10 +292,11 @@ struct NetPage: View {
     private func chip(_ name: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Text(name)
             .font(.system(size: 12, weight: selected ? .bold : .regular))
-            .foregroundColor(selected ? .white : Color(hex: 0x8A94A6))
+            // 1.2.24: 选中胶囊双态（深色模式=亮底深字；原 .white + C.textMain 在深色下白底白字看不清）
+            .foregroundColor(selected ? C.chipSelFg : Color(hex: 0x8A94A6))
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
-            .background(selected ? C.textMain : C.chipBg)
+            .background(selected ? C.chipSelBg : C.chipBg)
             .cornerRadius(8)
             .contentShape(Rectangle())
             .onTapGesture { action() }

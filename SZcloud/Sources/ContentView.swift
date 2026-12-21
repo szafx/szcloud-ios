@@ -68,7 +68,7 @@ struct BottomNav: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Hairline(color: C.barBorder)   // 1.2.24: 界限线加深，与浅灰多选操作栏/内容区分
+            Rectangle().fill(C.barBorder).frame(height: 1)   // 1.2.24: 界限线加深加粗（0.5→1pt），与内容区/多选操作栏明确分开
             HStack(spacing: 0) {
                 item(0, "ic_nav_files", "网盘")
                 item(1, "ic_v_transfer", "传输")

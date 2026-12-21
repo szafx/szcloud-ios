@@ -121,7 +121,7 @@ struct LocalPage: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 Button(action: { M.localGoUp() }) {
-                    Icon(name: "ic_v_back", size: 24)
+                    Icon(name: "ic_v_back", size: 24, tint: C.textMid)
                         .frame(width: 40, height: 40)
                         .contentShape(Rectangle())
                 }
@@ -176,7 +176,7 @@ struct LocalPage: View {
             .padding(.bottom, 2)
 
             HStack(spacing: 0) {
-                Icon(name: "ic_search_fill", size: 18)
+                Icon(name: "ic_search_fill", size: 18, tint: C.textMid)
                 TextField("搜索本地文件", text: $M.localSearchQuery)
                     .font(.system(size: 14))
                     .foregroundColor(C.textMain)
@@ -218,14 +218,14 @@ struct LocalPage: View {
                     Text("排序")
                         .font(.system(size: 13))
                         .foregroundColor(C.textMid)
-                    Icon(name: "ic_v_sort", size: 16)
+                    Icon(name: "ic_v_sort", size: 16, tint: C.textMid)
                 }
                 .padding(.trailing, 4)
                 .padding(.vertical, 6)
                 .contentShape(Rectangle())
                 .onTapGesture { showSortMenu = true }
                 Spacer()
-                Icon(name: "ic_dots", size: 24)
+                Icon(name: "ic_dots", size: 24, tint: C.textMid)
                     .frame(width: 34, height: 34)
                     .contentShape(Rectangle())
                     .onTapGesture { showMoreMenu = true }

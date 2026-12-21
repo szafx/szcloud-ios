@@ -61,7 +61,7 @@ struct TextViewerScreen: View {
                     .lineLimit(1)
                     .padding(.horizontal, 44)
                 HStack {
-                    Icon(name: "ic_control_back", size: 24)
+                    Icon(name: "ic_control_back", size: 24, tint: C.textMid)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                         .onTapGesture { dismiss() }
