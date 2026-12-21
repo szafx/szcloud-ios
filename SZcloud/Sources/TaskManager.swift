@@ -504,7 +504,9 @@ final class TaskManager: ObservableObject {
 
             // ① 主通道 PCDN（bcsp2p 多源直拉，8 连接并行 1MiB 块，免券、无账号风控、全文件类型）
             // 1.2.18: PCDN 无节点/无 fgid 记忆 30 分钟 → 下次直接跳过 PCDN 阶段（省启动等待）
-            let skipPcdn = (pcdnSkipUntil[t.path] ?? 0) > Date().timeIntervalSince1970
+            var skipPcdn = (pcdnSkipUntil[t.path] ?? 0) > Date().timeIntervalSince1970
+            // 1.2.27: 刚用券（boost 结束 55s 内或正在窗口内）→ 跳过 PCDN，直奔通用路线 csl=0（券冲刺的前提）
+            if Int64(Date().timeIntervalSince1970 * 1000) - Prefs.boostUntil < 55_000 { skipPcdn = true }
             if !skipPcdn {
                 t.route = TaskManager.ROUTE_PCDN
                 t.note = ""
@@ -1051,6 +1053,75 @@ final class TaskManager: ObservableObject {
         var live: Int64 = 0   // 1.2.19: 在途字节（块内已收到未落盘）→ 速度/进度实时（原来按 4MB 块跳变=锯齿）
         let nw = min(NW, Int(lastBlock - firstBlock + 1))
         let group = DispatchGroup()
+        // 1.2.27: 10s 券冲刺（§22 实验）——券窗口 csl=0 链 TTL ~60s：resolve 后 50s 时把剩余按
+        //   ≤52MB 切片、最多 32 路并发 pre-open 大 Range（签名只在受理时校验 → 受理后过 TTL 仍续流）
+        let viaBoostMs = Int64(Date().timeIntervalSince1970 * 1000) - Prefs.boostUntil
+        let sprintEligible = dlink.contains("csl=0") && viaBoostMs < 55_000
+        let sprintAt = Date().timeIntervalSince1970 + 50.0
+        var sprintFired = false
+
+        func fireSprint(_ fromBlock: Int64) {
+            let SLICE_BLOCKS: Int64 = 13   // 13×4MB = 52MB（§22：54MB ok / 56MB → 403 hitcode:104）
+            let MAX_SLICES = 32
+            let nb = lastBlock - fromBlock + 1
+            if nb <= 0 { return }
+            let slices = min(MAX_SLICES, Int((nb + SLICE_BLOCKS - 1) / SLICE_BLOCKS))
+            self.pcdnDiag("sprint-fire from=\(fromBlock) blocks=\(nb) slices=\(slices)")
+            for si in 0..<slices {
+                let b0 = fromBlock + Int64(si) * SLICE_BLOCKS
+                let b1 = min(lastBlock, b0 + SLICE_BLOCKS - 1)
+                let lo = b0 * chunk
+                let hi = min(total, (b1 + 1) * chunk)
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    defer { group.leave() }
+                    let streamer = HTTPStreamer()
+                    self.addParStreamer(t, streamer)
+                    defer { self.removeParStreamer(t, streamer); streamer.finish() }
+                    var ok = false
+                    var liveAdd: Int64 = 0
+                    var pos = lo
+                    do {
+                        guard let url = URL(string: dlink) else { throw IOException("bad url") }
+                        var req = URLRequest(url: url)
+                        req.httpMethod = "GET"
+                        req.timeoutInterval = 60
+                        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                        if !BaiduApi.cookie.isEmpty { req.setValue(BaiduApi.cookie, forHTTPHeaderField: "Cookie") }
+                        req.setValue("bytes=\(lo)-\(hi - 1)", forHTTPHeaderField: "Range")
+                        let code = try streamer.run(req) { piece in
+                            lock.lock()
+                            let left = hi - pos
+                            if left > 0 {
+                                let take = piece.prefix(Int(left))
+                                do { try fh.seek(toOffset: UInt64(pos)); try fh.write(contentsOf: take) } catch { }
+                                pos += Int64(take.count)
+                                live += Int64(take.count)
+                                liveAdd += Int64(take.count)
+                            }
+                            lock.unlock()
+                        }
+                        if code != 206 && code != 200 { throw IOException("sprint HTTP \(code)") }
+                        if pos < hi { throw IOException("sprint 短读 \(pos - lo)/\(hi - lo)") }
+                        ok = true
+                    } catch {
+                        lock.lock(); live -= liveAdd; lock.unlock()
+                        if t.cancelRequested { lock.lock(); if failure == nil { failure = CanceledError() }; lock.unlock() }
+                        else if t.pauseRequested { lock.lock(); if failure == nil { failure = PausedError() }; lock.unlock() }
+                    }
+                    if ok {
+                        lock.lock()
+                        let got = hi - lo
+                        live -= got
+                        written += got
+                        for b in b0...b1 { doneBits[Int(b - firstBlock)] = true }
+                        while contigNext <= lastBlock && doneBits[Int(contigNext - firstBlock)] { contigNext += 1 }
+                        lock.unlock()
+                    }
+                }
+            }
+        }
+
         for _ in 0..<nw {
             group.enter()
             DispatchQueue.global(qos: .utility).async {
@@ -1065,6 +1136,10 @@ final class TaskManager: ObservableObject {
                     if failedNow { return }
                     if t.cancelRequested { lock.lock(); if failure == nil { failure = CanceledError() }; lock.unlock(); return }
                     if t.pauseRequested { lock.lock(); if failure == nil { failure = PausedError() }; lock.unlock(); return }
+                    lock.lock()
+                    let sfNow = sprintFired
+                    lock.unlock()
+                    if sfNow { return }   // 1.2.27: 冲刺已开（大 Range 接管剩余）→ 小任务收工
                     lock.lock()
                     let b = next
                     next += 1
@@ -1139,6 +1214,14 @@ final class TaskManager: ObservableObject {
             lock.lock(); let bad = failure != nil; lock.unlock()
             if bad { abortParStreamers(t) }
             let now = Date().timeIntervalSince1970
+            // 1.2.27: 券冲刺时点到了 → 停小任务，把 from=next 起的剩余按 52MB 切片并发 pre-open
+            if sprintEligible && !bad && now >= sprintAt {
+                var fromB: Int64 = -1
+                lock.lock()
+                if !sprintFired { sprintFired = true; fromB = next }
+                lock.unlock()
+                if fromB >= 0 { fireSprint(fromB) }
+            }
             if now - lastT >= 0.5 {
                 lock.lock(); let cur = off + written + live; lock.unlock()
                 t.done = cur
@@ -1161,6 +1244,13 @@ final class TaskManager: ObservableObject {
             try? fh.truncate(atOffset: UInt64(contigEnd))
             t.done = contigEnd
             throw e
+        }
+        if cn <= lastBlock {
+            // 1.2.27: 冲刺后仍有缺口（无 failure）→ 截回连续前缀并按未完成抛错（上层续传/降级）
+            let contigEnd = max(off, min(total, cn * chunk))
+            try? fh.truncate(atOffset: UInt64(contigEnd))
+            t.done = contigEnd
+            throw IOException("未完成（券冲刺止） \(cn)/\(lastBlock + 1)")
         }
     }
 
