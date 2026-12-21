@@ -145,16 +145,26 @@ struct AlertLayer: View {
                             .padding(.top, 22)
                             .padding(.horizontal, 22)
                         if let msg = a.message {
-                            ScrollView {
+                            // 1.2.24: 短消息用普通 Text（紧凑，解压弹窗同款；ScrollView 会撑满 300pt 留大片空白）；长消息才滚动
+                            if msg.count > 160 {
+                                ScrollView {
+                                    Text(msg)
+                                        .font(.system(size: 13))
+                                        .foregroundColor(Color(hex: 0x5A6474))
+                                        .multilineTextAlignment(.center)
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .frame(maxHeight: 300)
+                                .padding(.top, 14)
+                                .padding(.horizontal, 22)
+                            } else {
                                 Text(msg)
                                     .font(.system(size: 13))
                                     .foregroundColor(Color(hex: 0x5A6474))
                                     .multilineTextAlignment(.center)
-                                    .frame(maxWidth: .infinity)
+                                    .padding(.top, 14)
+                                    .padding(.horizontal, 22)
                             }
-                            .frame(maxHeight: 300)
-                            .padding(.top, 14)
-                            .padding(.horizontal, 22)
                         }
                         if a.input != nil {
                             TextField(a.placeholder ?? "", text: $inputText)
