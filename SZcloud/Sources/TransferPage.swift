@@ -308,18 +308,8 @@ struct TransferPage: View {
 
         var progText = ""
         if running || paused {
+            // 1.2.25: 行1 只留 文件大小（速度/ETA 挪副行）
             progText = Fmt.sizeB(t.done) + "/" + Fmt.sizeB(t.size)
-            if st == BFTask.DOWNLOADING && t.speed > 0 {
-                progText += "   " + fmtSpeed(t.speed)
-                let remain = t.size - t.done
-                if remain > 0 {
-                    // 1.2.24: ETA 用本次会话的实时平均速度（原为瞬时速度，跳得厉害）
-                    let av = avgSpeed(t)
-                    let est = av > 0 ? av : Double(t.speed)
-                    if est > 0 { progText += " · 剩 " + fmtEta(Int64(Double(remain) / est)) }
-                }
-            }
-            if paused { progText = "已暂停   " + progText }
         }
         var sub = ""
         var subShow = true
@@ -334,9 +324,22 @@ struct TransferPage: View {
         case BFTask.QUEUED: sub = "等待中"
         case BFTask.PREPARING: sub = "获取快链中…"
         case BFTask.DOWNLOADING, BFTask.PAUSED:
-            // 1.2.24: note 独立一行（原来拼在进度行里会把路线胶囊/ETA 挤没）
-            sub = t.note
-            subShow = !t.note.isEmpty
+            // 1.2.25: 副行 = 「速度 · 剩 X · note」（行1 只留 胶囊+大小）
+            var parts: [String] = []
+            if st == BFTask.DOWNLOADING {
+                if t.speed > 0 { parts.append(fmtSpeed(t.speed)) }
+                let remain = t.size - t.done
+                if remain > 0 && t.speed > 0 {
+                    let av = avgSpeed(t)   // ETA 用本次会话的实时平均速度
+                    let est = av > 0 ? av : Double(t.speed)
+                    if est > 0 { parts.append("剩 " + fmtEta(Int64(Double(remain) / est))) }
+                }
+            } else {
+                parts.append("已暂停")
+            }
+            if !t.note.isEmpty { parts.append(t.note) }
+            sub = parts.joined(separator: " · ")
+            subShow = !sub.isEmpty
         case BFTask.FAILED:
             sub = t.error.isEmpty ? "下载失败" : t.error
             subColor = C.red
@@ -367,15 +370,15 @@ struct TransferPage: View {
                         .padding(.top, 7)
                 }
                 if running || paused {
+                    // 1.2.25: 行1 = 路线胶囊 + 文件大小（胶囊在最前）
                     HStack(spacing: 6) {
+                        if !t.route.isEmpty { routePill(t.route) }
                         Text(progText)
                             .font(.system(size: 11))
                             .foregroundColor(Color(hex: 0xA9B2C3))
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        Spacer(minLength: 4)
-                        // 1.2.24: 路线胶囊固定最右（layoutPriority）——文字再长也不被挤掉
-                        if !t.route.isEmpty { routePill(t.route).layoutPriority(1) }
+                        Spacer(minLength: 0)
                     }
                     .padding(.top, 5)
                 }
