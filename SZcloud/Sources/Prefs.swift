@@ -69,4 +69,18 @@ enum Prefs {
     static func pSetLong(_ k: String, _ v: Int64) { d.set(Double(v), forKey: "p_" + k) }
     static func pString(_ k: String, _ def: String) -> String { d.string(forKey: "p_" + k) ?? def }
     static func pSetString(_ k: String, _ v: String) { d.set(v, forKey: "p_" + k) }
+
+    // ---- 1.2.26: PCDN 预热缓存（fgid/uk/身份，跨重启复用） ----
+    static var pcdnFgidCache: String {
+        get { d.string(forKey: "pcdnFgidCache") ?? "" }
+        set { d.set(newValue, forKey: "pcdnFgidCache") }
+    }
+    static var pcdnUk: String {
+        get { d.string(forKey: "pcdnUk") ?? "" }
+        set { d.set(newValue, forKey: "pcdnUk") }
+    }
+    static var signIdentity: String {
+        get { d.string(forKey: "signIdentity") ?? "" }
+        set { d.set(newValue, forKey: "signIdentity") }
+    }
 }

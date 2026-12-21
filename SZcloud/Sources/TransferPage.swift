@@ -338,6 +338,8 @@ struct TransferPage: View {
                 parts.append("已暂停")
             }
             if !t.note.isEmpty { parts.append(t.note) }
+            // 1.2.26: 启动链还没有速度时的占位提示（否则副行为空，像没反应）
+            if parts.isEmpty && st == BFTask.DOWNLOADING { parts.append("连接节点中…") }
             sub = parts.joined(separator: " · ")
             subShow = !sub.isEmpty
         case BFTask.FAILED:

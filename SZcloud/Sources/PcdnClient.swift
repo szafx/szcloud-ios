@@ -367,8 +367,32 @@ enum PcdnClient {
     private static var ukCacheValue: Int64 = 0
     private static var ukCacheKey = ""
 
+    // 1.2.26: fgid 落盘（JSON: path → {g,s,t}；7 天 TTL）— 跨重启命中省 1 次 apiThrottle+HTTP
+    private static let FGID_DISK_TTL: TimeInterval = 7 * 24 * 3600
+    private static func fgidFromDisk(_ path: String) -> (String, Int64)? {
+        let raw = Prefs.pcdnFgidCache
+        guard !raw.isEmpty, let data = raw.data(using: .utf8),
+              let all = (try? JSONSerialization.jsonObject(with: data)) as? [String: [String: Any]],
+              let o = all[path] else { return nil }
+        let t = (o["t"] as? Double) ?? 0
+        if Date().timeIntervalSince1970 - t > FGID_DISK_TTL { return nil }
+        guard let g = o["g"] as? String, !g.isEmpty, let sv = o["s"] as? Double, sv > 0 else { return nil }
+        return (g, Int64(sv))
+    }
+    private static func fgidToDisk(_ path: String, _ fg: String, _ fsize: Int64) {
+        var all: [String: [String: Any]] = [:]
+        if let data = Prefs.pcdnFgidCache.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: [String: Any]] { all = obj }
+        if all.count > 200 { all = [:] }
+        all[path] = ["g": fg, "s": Double(fsize), "t": Date().timeIntervalSince1970]
+        if let dd = try? JSONSerialization.data(withJSONObject: all), let str = String(data: dd, encoding: .utf8) {
+            Prefs.pcdnFgidCache = str
+        }
+    }
+
     static func fgid(_ path: String) throws -> (fgid: String, fsize: Int64) {
         if let c = fgidCache[path] { return c }
+        if let dc = fgidFromDisk(path) { fgidCache[path] = dc; return dc }   // 1.2.26: 落盘缓存
         let enc = path.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? path
         BaiduApi.apiThrottle()
         let r = try BaiduApi.http("GET", "https://pan.baidu.com/cms/fgid?method=query&path=" + enc, ua: P2SP_UA)
@@ -379,6 +403,7 @@ enum PcdnClient {
         let fsize = BaiduApi.l(j, "fsize", 0)
         guard !fg.isEmpty, fsize > 0 else { throw IOException("fgid 结果不完整") }
         fgidCache[path] = (fg, fsize)
+        fgidToDisk(path, fg, fsize)   // 1.2.26: 落盘
         return (fg, fsize)
     }
 
@@ -386,6 +411,10 @@ enum PcdnClient {
     static func getUk() throws -> Int64 {
         let key = BaiduApi.md5Hex(BaiduSign.cookieVal(BaiduApi.cookie, "BDUSS"))
         if ukCacheValue > 0 && key == ukCacheKey { return ukCacheValue }
+        let pu = Prefs.pcdnUk   // 1.2.26: 落盘缓存（按 BDUSS 指纹校验）
+        if pu.hasPrefix(key + ":") {
+            if let v = Int64(pu.dropFirst(key.count + 1)), v > 0 { ukCacheValue = v; ukCacheKey = key; return v }
+        }
         BaiduApi.apiThrottle()
         let r = try BaiduApi.http("GET", "https://pan.baidu.com/api/gettemplatevariable?fields=%5B%22uk%22%5D", ua: BaiduApi.UA_WEB)
         guard let j = BaiduApi.jdict(r.body), let res = BaiduApi.jdict(j["result"]) else { throw IOException("取 uk 失败") }
@@ -393,6 +422,7 @@ enum PcdnClient {
         if uk <= 0 { throw IOException("uk 为空") }
         ukCacheValue = uk
         ukCacheKey = key
+        Prefs.pcdnUk = key + ":" + String(uk)   // 1.2.26: 落盘
         return uk
     }
 
@@ -799,8 +829,18 @@ enum PcdnClient {
     /// 从 offset 起顺序拉块解密写入 fh。PARALLEL 个 worker 并行（各自 keep-alive、同 peer 优先），
     /// 块用共享计数器动态分配；失败节点进 bad 表；全候选失败 → 重调度一次重试。
     /// pause/cancel 抛 PausedError/CanceledError（TaskManager.abortActiveStreamer → cancelAll 打断在途请求）。
+    final class KeysBox { var keys: [[String: Any]]? = nil; var err: Error? = nil }
+
     static func stream(t: BFTask, fh: FileHandle, offset: Int64, total: Int64, fgidHex: String) throws {
+        // 1.2.26: 启动链并行预热 — encryptKeys 与 uk+seed 并发（原来全串行 3s+ → ~1.5s）
+        let keysSem = DispatchSemaphore(value: 0)
+        let keysBox = KeysBox()
+        DispatchQueue.global(qos: .utility).async {
+            do { keysBox.keys = try encryptKeys(t.path) } catch { keysBox.err = error }
+            keysSem.signal()
+        }
         let uk = try getUk()
+        if t.pauseRequested { throw TaskManager.PausedError() }
         var firstPeersOpt: [PcdnPeer]? = nil
         var qerr: Error? = nil
         for qi in 0..<2 {                                   // seed 偶发超时/抖动 → 重试一次（1.2.13）
@@ -812,7 +852,11 @@ enum PcdnClient {
             throw e
         }
         if firstPeers.isEmpty { throw IOException("pcdn 无可用节点") }
-        let keys = try encryptKeys(t.path)
+        if t.pauseRequested { throw TaskManager.PausedError() }
+        keysSem.wait()
+        if t.pauseRequested { throw TaskManager.PausedError() }
+        if let ke = keysBox.err { throw ke }
+        let keys = keysBox.keys ?? []
 
         let firstBlock = offset / BLOCK
         let lastBlock = (total - 1) / BLOCK
@@ -820,8 +864,8 @@ enum PcdnClient {
         let shared = PcdnSharedState(next: firstBlock, peers: firstPeers)
         shared.doneBits = [Bool](repeating: false, count: Int(lastBlock - firstBlock + 1))
         shared.contigNext = firstBlock
-        // 深度调度小模型 + 先验：探一次 CDN 补齐直链（拿 csl 档位 → estCdn 先验）；失败不影响 PCDN 主流程
-        _ = try? ensureCdnLink(t: t, model: shared.model)
+        // 深度调度小模型 + 先验：探一次 CDN 补齐直链（1.2.26: 独立后台线程，不阻塞 worker 启动）
+        DispatchQueue.global(qos: .utility).async { _ = try? ensureCdnLink(t: t, model: shared.model) }
         let streamT0 = Date().timeIntervalSince1970
 
         let group = DispatchGroup()

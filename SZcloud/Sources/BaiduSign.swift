@@ -261,6 +261,26 @@ enum BaiduSign {
         return j
     }
 
+    // 1.2.26: 身份缓存落盘（跨重启复用；30 分钟 TTL 内免重签 SAPI/report 三连）
+    private static func loadIdentityFromDisk(_ bduss: String) -> Bool {
+        let raw = Prefs.signIdentity
+        if raw.isEmpty { return false }
+        let parts = raw.components(separatedBy: "|")
+        if parts.count < 5 { return false }
+        if md5Hex(bduss) != parts[0] { return false }
+        guard let at = TimeInterval(parts[4]), Date().timeIntervalSince1970 - at < IDENTITY_TTL else { return false }
+        lock.lock()
+        cacheBduss = bduss; cacheUid = parts[1]; cacheSecret = parts[2]; cacheVip = parts[3]; cacheAt = at
+        lock.unlock()
+        return true
+    }
+    private static func saveIdentityToDisk(_ bduss: String) {
+        lock.lock()
+        let v = md5Hex(bduss) + "|" + (cacheUid ?? "") + "|" + (cacheSecret ?? "") + "|" + cacheVip + "|" + String(cacheAt)
+        lock.unlock()
+        Prefs.signIdentity = v
+    }
+
     private static func ensureIdentity(_ cookie: String, _ bduss: String, _ devId: String) throws {
         lock.lock()
         if cacheBduss == bduss, cacheUid != nil, cacheSecret != nil, Date().timeIntervalSince1970 - cacheAt < IDENTITY_TTL {
@@ -268,6 +288,7 @@ enum BaiduSign {
             return
         }
         lock.unlock()
+        if loadIdentityFromDisk(bduss) { return }   // 1.2.26: 落盘身份命中
 
         // 1) SAPI getuinfo → uid
         var f: [String: String] = [:]
@@ -329,5 +350,6 @@ enum BaiduSign {
         cacheVip = vip
         cacheAt = Date().timeIntervalSince1970
         lock.unlock()
+        saveIdentityToDisk(bduss)   // 1.2.26
     }
 }
