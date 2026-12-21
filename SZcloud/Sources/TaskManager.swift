@@ -541,7 +541,11 @@ final class TaskManager: ObservableObject {
                 } catch let e as CanceledError { throw e
                 } catch { pcdnDiag("通用路线 resolve fail: " + ((error as? IOException)?.message ?? "\(error)")); glink = nil }
 
-                if let g = glink, BaiduSign.cslOf(g) == "0" {
+                // 1.2.28: 券链(csl=0)失败（冲刺止/403）→ 清直链缓存 + 重新 resolve 一次：
+                //   窗口内 → 再拿 csl=0 续跑；窗口外 → resolve 自动落到 origin=player 的 csl=1001
+                //   （~1MB/s 通用慢链），不再直接掉 80KB/s 普通通道。
+                var reResolved = false
+                while !done, let g = glink, BaiduSign.cslOf(g) == "0" {
                     resumeYielded()   // 1.2.24: csl=0 快链 → 被挂起的慢任务恢复并行
                     do {
                         try download(t, dlink: g, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
@@ -549,7 +553,17 @@ final class TaskManager: ObservableObject {
                     } catch let e as PausedError { throw e
                     } catch let e as CanceledError { throw e
                     } catch { pcdnDiag("通用路线(csl0) fail: " + ((error as? IOException)?.message ?? "\(error)")) }
-                } else if let g = glink {
+                    if done || reResolved { break }
+                    reResolved = true
+                    BaiduSign.invalidateDlinkCache()
+                    glink = nil
+                    do {
+                        glink = try BaiduSign.resolve(t.path)
+                    } catch let e as PausedError { throw e
+                    } catch let e as CanceledError { throw e
+                    } catch { pcdnDiag("通用路线 re-resolve fail: " + ((error as? IOException)?.message ?? "\(error)")) }
+                }
+                if !done, let g = glink, BaiduSign.cslOf(g) != "0" {
                     // csl≠0（大文件限速）：视频先试 dlna（多媒体路线 csl=0 5-11MB/s），其余走 origin=player 链（csl=1001 ~1MB/s）
                     if video {
                         do {
@@ -883,6 +897,8 @@ final class TaskManager: ObservableObject {
                 offset = fileSize(part)
                 t.done = offset
                 try? fh.seek(toOffset: UInt64(offset))
+                let em = (error as? IOException)?.message ?? ""
+                if em.contains("HTTP 403") { break }   // 1.2.28: 死链 403 → 同链重试无意义，尽快交上层换链
                 if attempt < 2 { Thread.sleep(forTimeInterval: 1.5) }
             }
         }
