@@ -14,6 +14,16 @@ final class AppModel: ObservableObject {
     @Published var playerRoute: PlayerRoute? = nil  // 打开播放器
     @Published var showLogin = false                 // 打开登录页（WKWebView）
 
+    // ---------- 1.2.24: 外观（跟随系统/浅色/深色） ----------
+    @Published var appearance: String = Prefs.appearance
+    var colorSchemeOverride: ColorScheme? {
+        appearance == "light" ? .light : (appearance == "dark" ? .dark : nil)
+    }
+    func setAppearance(_ a: String) {
+        Prefs.appearance = a
+        appearance = a
+    }
+
     struct ToastInfo: Identifiable { let id = UUID(); let text: String }
     struct PlayerRoute: Identifiable {
         let id = UUID()

@@ -264,7 +264,7 @@ struct LocalPage: View {
     private var localSelBottomBar: some View {
         let single = M.localSelected.count == 1
         return VStack(spacing: 0) {
-            Hairline()
+            Hairline(color: C.barBorder)   // 1.2.24: 加深界限线 + 浅灰底，与底部导航区分
             HStack(spacing: 0) {
                 OpButton(icon: "ic_op_share", label: "分享") { pickOp("分享") }
                 OpButton(icon: "ic_op_copy", label: "复制") { pickOp("复制") }
@@ -285,7 +285,7 @@ struct LocalPage: View {
             }
         }
         .frame(height: 116)
-        .background(Color.white)
+        .background(C.barBg)
     }
 
     private var clipBar: some View {

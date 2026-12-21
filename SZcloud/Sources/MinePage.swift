@@ -76,7 +76,7 @@ struct MinePage: View {
                 Color.clear.frame(height: 30)
             }
         }
-        .background(Color.white)
+        .background(C.bg)
     }
 
     private var displayName: String {

@@ -192,10 +192,10 @@ struct TransferPage: View {
                     let sel = M.taskFilter == it.1
                     Text(it.0)
                         .font(.system(size: 12, weight: sel ? .bold : .regular))
-                        .foregroundColor(sel ? .white : C.textSub)
+                        .foregroundColor(sel ? C.chipSelFg : C.textSub)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(sel ? C.tabDark : Color(hex: 0xF1F3F8))
+                        .background(sel ? C.chipSelBg : C.chipBg)
                         .cornerRadius(8)
                         .contentShape(Rectangle())
                         .onTapGesture { M.taskFilter = it.1 }
@@ -275,6 +275,15 @@ struct TransferPage: View {
         return "\(sec / 3600) 小时 \((sec % 3600) / 60) 分"
     }
 
+    /// 1.2.24: 本次下载会话的实时平均速度 = (done - runStartDone) / 已跑时长
+    private func avgSpeed(_ t: BFTask) -> Double {
+        let el = Date().timeIntervalSince1970 - t.runStartAt
+        guard t.runStartAt > 0, el >= 2 else { return 0 }
+        let bytes = t.done - t.runStartDone
+        guard bytes > 0 else { return 0 }
+        return Double(bytes) / el
+    }
+
     /// 路线胶囊（有底色小标签）：多媒体=青绿 通用=紫 PCDN=橙 普通=灰（只在下载中显示，完成行不显示）
     private func routePill(_ r: String) -> some View {
         let c: Color = r == TaskManager.ROUTE_FAST ? Color(hex: 0x00A88F)
@@ -303,9 +312,13 @@ struct TransferPage: View {
             if st == BFTask.DOWNLOADING && t.speed > 0 {
                 progText += "   " + fmtSpeed(t.speed)
                 let remain = t.size - t.done
-                if remain > 0 { progText += " · 剩 " + fmtEta(remain / t.speed) }   // 1.2.21: 预计剩余时间
+                if remain > 0 {
+                    // 1.2.24: ETA 用本次会话的实时平均速度（原为瞬时速度，跳得厉害）
+                    let av = avgSpeed(t)
+                    let est = av > 0 ? av : Double(t.speed)
+                    if est > 0 { progText += " · 剩 " + fmtEta(Int64(Double(remain) / est)) }
+                }
             }
-            if !t.note.isEmpty { progText += "   · " + t.note }
             if paused { progText = "已暂停   " + progText }
         }
         var sub = ""
@@ -320,13 +333,17 @@ struct TransferPage: View {
             sub = Fmt.sizeB(t.size > 0 ? t.size : t.done) + " " + f.string(from: Date(timeIntervalSince1970: Double(ts) / 1000)) + " 下载到:Download ›"
         case BFTask.QUEUED: sub = "等待中"
         case BFTask.PREPARING: sub = "获取快链中…"
-        case BFTask.DOWNLOADING, BFTask.PAUSED: subShow = false
+        case BFTask.DOWNLOADING, BFTask.PAUSED:
+            // 1.2.24: note 独立一行（原来拼在进度行里会把路线胶囊/ETA 挤没）
+            sub = t.note
+            subShow = !t.note.isEmpty
         case BFTask.FAILED:
             sub = t.error.isEmpty ? "下载失败" : t.error
             subColor = C.red
         default: sub = "已取消"
         }
-        if subShow && !t.note.isEmpty && st != BFTask.FAILED { sub += " · " + t.note }
+        if subShow && !t.note.isEmpty && st != BFTask.FAILED
+            && st != BFTask.DOWNLOADING && st != BFTask.PAUSED { sub += " · " + t.note }
 
         return HStack(spacing: 0) {
             Icon(name: FileIcons.listIcon(name: name), size: 42)
@@ -355,7 +372,10 @@ struct TransferPage: View {
                             .font(.system(size: 11))
                             .foregroundColor(Color(hex: 0xA9B2C3))
                             .lineLimit(1)
-                        if !t.route.isEmpty { routePill(t.route) }
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        // 1.2.24: 路线胶囊固定最右（layoutPriority）——文字再长也不被挤掉
+                        if !t.route.isEmpty { routePill(t.route).layoutPriority(1) }
                     }
                     .padding(.top, 5)
                 }
@@ -489,7 +509,7 @@ struct TransferPage: View {
 
     private var taskSelBar: some View {
         VStack(spacing: 0) {
-            Hairline()
+            Hairline(color: C.barBorder)   // 1.2.24: 加深界限线 + 浅灰底，与白底底部导航区分
             HStack(spacing: 0) {
                 OpButton(icon: "ic_op_pause", label: "暂停") { taskSelOp("pause") }
                 OpButton(icon: "ic_op_play", label: "开始") { taskSelOp("resume") }
@@ -498,7 +518,7 @@ struct TransferPage: View {
             }
             .frame(height: 59)
         }
-        .background(Color.white)
+        .background(C.barBg)
     }
 
     // MARK: - 加速券条

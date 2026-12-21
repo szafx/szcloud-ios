@@ -41,6 +41,7 @@ struct SheetBody: View {
 // MARK: - 设置弹层（dialog_settings）
 
 struct SettingsSheet: View {
+    @ObservedObject var M = AppModel.shared
     @State private var limit: String = ""
     @State private var loggedIn: Bool = false
 
@@ -67,6 +68,30 @@ struct SettingsSheet: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 6)
+                .padding(.bottom, 8)
+                Hairline()
+                // 1.2.24: 外观（跟随系统 / 浅色 / 深色）
+                HStack(spacing: 0) {
+                    Text("外观")
+                        .font(.system(size: 14))
+                        .foregroundColor(C.textMain)
+                    Spacer()
+                    ForEach(["system", "light", "dark"], id: \.self) { key in
+                        let on = M.appearance == key
+                        Text(key == "system" ? "跟随系统" : (key == "light" ? "浅色" : "深色"))
+                            .font(.system(size: 12, weight: on ? .bold : .regular))
+                            .foregroundColor(on ? C.chipSelFg : C.textSub)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(on ? C.chipSelBg : C.chipBg)
+                            .cornerRadius(8)
+                            .padding(.leading, 6)
+                            .contentShape(Rectangle())
+                            .onTapGesture { M.setAppearance(key) }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
                 .padding(.bottom, 8)
                 Hairline()
                 HStack(spacing: 0) {
@@ -684,7 +709,7 @@ struct ClearTasksDialog: View {
                 .padding(.top, 16)
             }
             .frame(width: 300)
-            .background(Color.white)
+            .background(C.bg)
             .cornerRadius(14)
         }
     }
@@ -753,7 +778,7 @@ struct UploadModeDialog: View {
                     .onTapGesture { AppModel.shared.sheet = nil }
             }
             .frame(width: 300)
-            .background(Color.white)
+            .background(C.bg)
             .cornerRadius(14)
         }
     }
@@ -830,7 +855,7 @@ struct BoostPickerDialog: View {
             }
             .background(
                 RoundedCornerShape(radius: 16, corners: [.topLeft, .topRight])
-                    .fill(Color.white)
+                    .fill(C.bg)
                     .ignoresSafeArea(edges: .bottom)
             )
         }

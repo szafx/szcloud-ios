@@ -52,6 +52,11 @@ enum Prefs {
         get { d.string(forKey: "recentFiles") ?? "[]" }
         set { d.set(newValue, forKey: "recentFiles") }
     }
+    /// 1.2.24: 外观模式 "system" | "light" | "dark"
+    static var appearance: String {
+        get { d.string(forKey: "appearance") ?? "system" }
+        set { d.set(newValue, forKey: "appearance") }
+    }
 
     // ---- 播放器设置（对应安卓 player 专用 SharedPreferences） ----
     static func pBool(_ k: String, _ def: Bool) -> Bool { d.object(forKey: "p_" + k) == nil ? def : d.bool(forKey: "p_" + k) }

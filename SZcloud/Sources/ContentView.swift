@@ -19,7 +19,7 @@ struct ContentView: View {
 
                 BottomNav()
             }
-            .background(Color.white.ignoresSafeArea())
+            .background(C.bg.ignoresSafeArea())
 
             ToastLayer()
             AlertLayer()
@@ -32,6 +32,7 @@ struct ContentView: View {
         .fullScreenCover(item: $M.playerRoute) { r in
             PlayerScreen(spec: r.spec)
         }
+        .preferredColorScheme(M.colorSchemeOverride)   // 1.2.24: 外观（跟随系统/浅色/深色）
         .fullScreenCover(isPresented: $M.showLogin) {
             LoginScreen()
         }
@@ -67,7 +68,7 @@ struct BottomNav: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Hairline()
+            Hairline(color: C.barBorder)   // 1.2.24: 界限线加深，与浅灰多选操作栏/内容区分
             HStack(spacing: 0) {
                 item(0, "ic_nav_files", "网盘")
                 item(1, "ic_v_transfer", "传输")
@@ -76,7 +77,7 @@ struct BottomNav: View {
             }
             .frame(height: 52)
         }
-        .background(Color.white)
+        .background(C.bg)
     }
 
     private func item(_ idx: Int, _ icon: String, _ label: String) -> some View {
@@ -196,7 +197,7 @@ struct AlertLayer: View {
                         }
                     }
                     .frame(width: 300)
-                    .background(Color.white)
+                    .background(C.bg)
                     .cornerRadius(14)
                 }
                 .onAppear {
@@ -239,7 +240,7 @@ struct SheetLayer: View {
                             .id(s.id)
                             .background(
                                 RoundedCornerShape(radius: 16, corners: [.topLeft, .topRight])
-                                    .fill(Color.white)
+                                    .fill(C.bg)
                                     .ignoresSafeArea(edges: .bottom)
                             )
                             .transition(.move(edge: .bottom))
@@ -333,7 +334,7 @@ struct ExtractLayer: View {
             .padding(.top, 18)
             .padding(.bottom, 6)
             .frame(width: 300)
-            .background(Color.white)
+            .background(C.bg)
             .cornerRadius(14)
         }
     }
@@ -389,7 +390,7 @@ struct ExtractLayer: View {
                 }
             }
             .frame(width: 300)
-            .background(Color.white)
+            .background(C.bg)
             .cornerRadius(14)
         }
         .onAppear {
@@ -481,7 +482,7 @@ struct miniAlert: View {
                 }
             }
             .frame(width: 300)
-            .background(Color.white)
+            .background(C.bg)
             .cornerRadius(14)
         }
     }
@@ -518,7 +519,7 @@ struct UploadLayer: View {
                             .onTapGesture { uc.canceled = true }
                     }
                     .frame(width: 300)
-                    .background(Color.white)
+                    .background(C.bg)
                     .cornerRadius(14)
                 }
             }
@@ -546,7 +547,7 @@ struct ShareLayer: View {
     var body: some View {
         if M.shareVisible {
             ZStack {
-                Color.white.ignoresSafeArea()
+                C.bg.ignoresSafeArea()
                 VStack(spacing: 0) {
                     // 顶栏：‹ + 居中「资源分享」
                     ZStack {
@@ -755,7 +756,7 @@ struct SharePromptLayer: View {
                             .padding(.bottom, 22)
                     }
                     .frame(width: 300)
-                    .background(RoundedRectangle(cornerRadius: 16).fill(Color.white))
+                    .background(RoundedRectangle(cornerRadius: 16).fill(C.bg))
                     Text("✕")
                         .font(.system(size: 14))
                         .foregroundColor(Color(hex: 0xB0B6C3))

@@ -434,7 +434,7 @@ struct NetPage: View {
 
     private var selBottomBar: some View {
         VStack(spacing: 0) {
-            Hairline()
+            Hairline(color: C.barBorder)   // 1.2.24: 加深界限线 + 浅灰底，与白底底部导航区分
             HStack(spacing: 0) {
                 OpButton(icon: "ic_op_download", label: "下载") { M.doBatchDownload(M.selectedPaths) }
                 OpButton(icon: "ic_op_share", label: "分享") { opShare() }
@@ -449,7 +449,7 @@ struct NetPage: View {
             }
         }
         .frame(height: 116)
-        .background(Color.white)
+        .background(C.barBg)
     }
 
     private func opShare() {

@@ -203,7 +203,7 @@ struct AnchoredMenu: View {
         }
         .frame(minWidth: 150)
         .padding(.vertical, 4)
-        .background(Color.white)
+        .background(C.bg)
         .cornerRadius(12)
         .shadow(color: Color.black.opacity(0.18), radius: 10, x: 0, y: 4)
     }

@@ -40,6 +40,9 @@ final class BFTask: Identifiable {
     var note: String = ""
     var doneAt: Int64 = 0
     var speed: Int64 = 0
+    // 1.2.24: 本次 runTask 开始时的 (时间, 已完成字节) → ETA 用实时平均速度算
+    var runStartAt: TimeInterval = 0
+    var runStartDone: Int64 = 0
 
     // 控制标志（内存）
     var queued: Bool = false

@@ -91,10 +91,6 @@ final class TaskManager: ObservableObject {
     private var workerStarted = false
     private var cooldownUntil: Int64 = 0
     private var dlnaNonMediaBlocked = false
-    // 连续下载主动软休息：满 5 分钟 → 停 60 秒（.part 续传自动继续），防连续长下载触发风控
-    private var softBreakDeadline: TimeInterval = 0
-    static let SOFT_BREAK_SECS: TimeInterval = 300
-    static let SOFT_BREAK_PAUSE: TimeInterval = 60
     private var notifAsked = false
     // 在途 HTTPStreamer：暂停/取消时从 UI 线程直接 abort → 不等当前 4MB 块流完，暂停毫秒级生效
     private let streamerLock = NSLock()
@@ -326,7 +322,8 @@ final class TaskManager: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self = self else { return }
             if c.status == BFTask.PAUSED { self.resume(c) }
-            else if tries > 0 && c.pauseRequested { self.resumeWhenPaused(c, tries: tries - 1) }
+            // 1.2.24: 无条件重试（原 && c.pauseRequested 在竞态下会提前断链 → 用券后任务卡「已暂停」）
+            else if tries > 0 { self.resumeWhenPaused(c, tries: tries - 1) }
         }
     }
 
@@ -498,7 +495,8 @@ final class TaskManager: ObservableObject {
             if t.pauseRequested { throw PausedError() }
             if t.cancelRequested { throw CanceledError() }
             t.status = BFTask.DOWNLOADING
-            softBreakDeadline = Date().timeIntervalSince1970 + TaskManager.SOFT_BREAK_SECS
+            t.runStartAt = Date().timeIntervalSince1970
+            t.runStartDone = t.done
             bump()
 
             var done = false
@@ -511,6 +509,7 @@ final class TaskManager: ObservableObject {
                 t.note = ""
                 persist()
                 bump()
+                resumeYielded()   // 1.2.24: PCDN 是快通道（不占账号带宽）→ 被挂起的慢任务不必干等，恢复并行
                 do {
                     try downloadPcdn(t)
                     done = true
@@ -540,6 +539,7 @@ final class TaskManager: ObservableObject {
                 } catch { pcdnDiag("通用路线 resolve fail: " + ((error as? IOException)?.message ?? "\(error)")); glink = nil }
 
                 if let g = glink, BaiduSign.cslOf(g) == "0" {
+                    resumeYielded()   // 1.2.24: csl=0 快链 → 被挂起的慢任务恢复并行
                     do {
                         try download(t, dlink: g, chunk: BaiduSign.CHUNK, ua: BaiduSign.appUa())
                         done = true
@@ -554,6 +554,7 @@ final class TaskManager: ObservableObject {
                             if !rr.dlink.isEmpty {
                                 t.route = TaskManager.ROUTE_FAST
                                 persist()
+                                resumeYielded()   // 1.2.24: 多媒体路线快通道 → 被挂起的慢任务恢复并行
                                 r = rr
                                 try download(t, dlink: rr.dlink, chunk: BaiduSign.CHUNK, ua: BaiduApi.UA_DL)   // 1.2.15: 多媒体路线也走并行分块
                                 done = true
@@ -977,21 +978,6 @@ final class TaskManager: ObservableObject {
         while pos < total {
             if t.cancelRequested { throw CanceledError() }
             if t.pauseRequested { throw PausedError() }
-            // 连续下载满 5 分钟：主动软休息 60 秒（.part 续传，自动继续），降低连续长下载风控
-            if Date().timeIntervalSince1970 >= softBreakDeadline {
-                t.note = "连续下载 5 分钟 · 休息 60 秒后自动继续"
-                t.speed = 0
-                bump()
-                let until = Date().timeIntervalSince1970 + TaskManager.SOFT_BREAK_PAUSE
-                while Date().timeIntervalSince1970 < until {
-                    if t.cancelRequested { throw CanceledError() }
-                    if t.pauseRequested { throw PausedError() }
-                    Thread.sleep(forTimeInterval: 0.5)
-                }
-                t.note = ""
-                bump()
-                softBreakDeadline = Date().timeIntervalSince1970 + TaskManager.SOFT_BREAK_SECS
-            }
             let end = min(pos + chunk - 1, total - 1)
             guard let url = URL(string: dlink) else { throw IOException("dlink 非法") }
             var req = URLRequest(url: url)

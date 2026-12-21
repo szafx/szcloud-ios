@@ -70,7 +70,7 @@ struct TextViewerScreen: View {
                 .padding(.leading, 4)
             }
             .frame(height: 48)
-            .background(Color.white)
+            .background(C.bg)
             Hairline()
             ScrollView {
                 Text(text)
@@ -80,9 +80,9 @@ struct TextViewerScreen: View {
                     .padding(14)
                     .textSelection(.enabled)
             }
-            .background(Color.white)
+            .background(C.bg)
         }
-        .background(Color.white.ignoresSafeArea())
+        .background(C.bg.ignoresSafeArea())
         .onAppear { load() }
     }
 
