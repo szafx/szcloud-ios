@@ -135,7 +135,8 @@ final class TaskManager: ObservableObject {
     @discardableResult
     private func scheduleHelper() -> Bool {
         cond.lock()
-        if helperActive { cond.unlock(); return true }
+        // 1.2.24: helper 已在跑（快通道）→ 不再让路/不再拉起 —— 慢任务并行（此前 return true 会把刚恢复的慢任务又 yield 回去）
+        if helperActive { cond.unlock(); return false }
         let FAST_MAX: Int64 = 300 * 1024 * 1024
         var idx = -1
         for (i, q) in queue.enumerated() {
