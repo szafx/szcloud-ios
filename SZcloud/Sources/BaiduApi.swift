@@ -2,7 +2,11 @@ import Foundation
 
 /// 百度网盘 API（与安卓 BaiduApi.java 1:1 对齐）
 enum BaiduApi {
-    static let UA_WEB = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Safari/537.36"
+    static let UA_WEB_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Safari/537.36"
+    static let UA_WEB_IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.2 Mobile/15E148 Safari/604.1"
+    /// 1.2.29: native 账号密码登录的会话是「app 会话」——服务器要求移动 UA：
+    /// Chrome UA 打 gettemplatevariable/quota 会 errno -6（用户未登录）。WebView 网页登录照旧用桌面 UA。
+    static var UA_WEB: String { Prefs.nativeLogin ? UA_WEB_IPHONE : UA_WEB_DESKTOP }
     static let UA_DL = "netdisk;P2SP;2.2.111.108;netdisk;13.21.7;25060RK16C;android-android;15;JSbridge4.4.0;jointBridge;1.1.0;"
 
     static var cookie: String = ""

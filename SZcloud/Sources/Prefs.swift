@@ -8,6 +8,17 @@ enum Prefs {
         get { d.string(forKey: "cookie") ?? "" }
         set { d.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "cookie") }
     }
+    /// 1.2.29: 登录方式 —— true = native 账号密码登录（app 会话，BaiduApi 用 iPhone UA）；
+    /// false = WebView 网页登录（web 会话，Chrome UA）。见 NativeLogin。
+    static var nativeLogin: Bool {
+        get { d.bool(forKey: "nativeLogin") }
+        set { d.set(newValue, forKey: "nativeLogin") }
+    }
+    /// native 登录 di 明文的 usedTimes 自增计数器
+    static var diUsedTimes: Int {
+        get { d.integer(forKey: "diUsedTimes") }
+        set { d.set(newValue, forKey: "diUsedTimes") }
+    }
     static var lastDir: String {
         get { d.string(forKey: "lastDir") ?? "/" }
         set { d.set(newValue, forKey: "lastDir") }
