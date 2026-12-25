@@ -77,10 +77,15 @@ enum BaiduSign {
     // ---- 基础工具 ----
     static func md5Hex(_ s: String) -> String { BaiduApi.md5Hex(s) }
 
+    /// 1.2.32: 对齐 Android URLEncoder 语义（保留 A-Za-z0-9 与 -._*~，其余 %XX）。
+    /// 之前用 .alphanumerics 把 `_` `.` 也编码成 %5F/%2E → SAPI 签名的 base 串与服务端
+    /// 规范化后的不一致 → getuinfo 在 iOS 上**永远** errno -2 110003「系统繁忙」
+    /// （拿 PC quote() 风格/安卓 URLEncoder 风格重放同一请求立即 errno 0 → 实证是编码问题）。
     static func enc(_ s: String?) -> String {
         let v = s ?? ""
-        let e = v.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? v
-        return e
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._*~")
+        return v.addingPercentEncoding(withAllowedCharacters: allowed) ?? v
     }
 
     static func sortedForm(_ data: [String: String]) -> String {

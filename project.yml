@@ -38,8 +38,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.szafx.bdfast
         INFOPLIST_FILE: SZcloud/Info.plist
         PRODUCT_NAME: SZcloud
-        MARKETING_VERSION: "1.2.31"
-        CURRENT_PROJECT_VERSION: "36"
+        MARKETING_VERSION: "1.2.32"
+        CURRENT_PROJECT_VERSION: "37"
         GENERATE_INFOPLIST_FILE: "NO"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
         OTHER_LDFLAGS: "$(inherited) -ObjC"
