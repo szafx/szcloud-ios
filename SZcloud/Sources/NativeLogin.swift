@@ -283,13 +283,14 @@ enum NativeLogin {
     private static func aesCbcEnc(_ data: [UInt8], key: [UInt8], iv: [UInt8]) -> [UInt8]? {
         var out = [UInt8](repeating: 0, count: data.count + kCCBlockSizeAES128)
         var moved = 0
+        let outCap = out.count
         let st: CCCryptorStatus = key.withUnsafeBytes { kp in
             iv.withUnsafeBytes { ip in
                 data.withUnsafeBytes { dp in
                     out.withUnsafeMutableBytes { op in
                         CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(0),
                                 kp.baseAddress, key.count, ip.baseAddress,
-                                dp.baseAddress, data.count, op.baseAddress, out.count, &moved)
+                                dp.baseAddress, data.count, op.baseAddress, outCap, &moved)
                     }
                 }
             }
