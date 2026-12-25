@@ -867,6 +867,10 @@ final class AppModel: ObservableObject {
                 case "banned": self.mineRiskText = "黑名单"
                 default: self.mineRiskText = "检查失败"
                 }
+                // 1.2.30: 服务器判 Cookie 失效(errno -6) → 清「我的页」秒显缓存。
+                // mineCache 只按 cookie 字符串指纹校验（字符串没变但服务器端失效时不会自动清）
+                // → 否则还显示着上次登录的用户名/空间/资产（假登录态）。
+                if code == "invalid" { self.clearMineCache() }
                 if code == "ok" {
                     if showOk { self.showToast("账号正常") }
                 } else {
