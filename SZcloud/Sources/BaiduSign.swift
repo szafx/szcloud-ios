@@ -291,24 +291,34 @@ enum BaiduSign {
         if loadIdentityFromDisk(bduss) { return }   // 1.2.26: 落盘身份命中
 
         // 1) SAPI getuinfo → uid
-        var f: [String: String] = [:]
-        f["bduss"] = bduss
-        f["client"] = "android"
-        f["tpl"] = "netdisk"
-        f["appid"] = "1"
-        f["app_version"] = APP_VERSION
-        f["sdk_version"] = "9.0.0.0.3"
-        f["sdkversion"] = "9.0.0.0.3"
-        f["clientid"] = devId
-        f["cuid"] = devId
-        f["sig"] = md5Hex(sortedForm(f) + "&sign_key=" + SAPI_SIGN_KEY)
-        BaiduApi.apiThrottleLight()
-        let r1 = try BaiduApi.http("POST", "https://passport.baidu.com/v2/sapi/center/getuinfo",
-                                   ua: SAPI_UA, postBody: sortedForm(f), timeout: 20)
-        guard let j = BaiduApi.jdict(r1.body) else { throw IOException("SAPI 响应异常 (HTTP \(r1.code))") }
-        var uid = BaiduApi.s(j, "uid")
-        if uid.isEmpty { uid = BaiduApi.s(j, "userid") }
-        if uid.isEmpty { throw IOException("SAPI 未返回 uid (code=\(BaiduApi.i(j, "code", -1)))") }
+        // 1.2.31: 失败不再抛错——locatedownload 实测不校验 rand（uid/secret 只参与 rand 计算）。
+        // 该接口对部分账号/会话返回 110003 系统繁忙；以前在这里 throw 会把整条通用路线打死。
+        var uid = ""
+        do {
+            var f: [String: String] = [:]
+            f["bduss"] = bduss
+            f["client"] = "android"
+            f["tpl"] = "netdisk"
+            f["appid"] = "1"
+            f["app_version"] = APP_VERSION
+            f["sdk_version"] = "9.0.0.0.3"
+            f["sdkversion"] = "9.0.0.0.3"
+            f["clientid"] = devId
+            f["cuid"] = devId
+            f["sig"] = md5Hex(sortedForm(f) + "&sign_key=" + SAPI_SIGN_KEY)
+            BaiduApi.apiThrottleLight()
+            let r1 = try BaiduApi.http("POST", "https://passport.baidu.com/v2/sapi/center/getuinfo",
+                                       ua: SAPI_UA, postBody: sortedForm(f), timeout: 20)
+            if let j = BaiduApi.jdict(r1.body) {
+                uid = BaiduApi.s(j, "uid")
+                if uid.isEmpty { uid = BaiduApi.s(j, "userid") }
+                if uid == "0" { uid = "" }
+            }
+            if uid.isEmpty { diagLine("identity: getuinfo 无 uid → 继续(uid 空)") }
+        } catch {
+            uid = ""
+            diagLine("identity: getuinfo 异常 → 继续(uid 空)")
+        }
 
         // 2) vip_type（取不到则省略）
         var vip = ""
@@ -324,23 +334,33 @@ enum BaiduSign {
         } catch { }
 
         // 3) report/user → uinfo → RC4(uid) 解 secret
-        var q = baseParams(devId, md5Hex(bduss))
-        q["channel"] = channel()
-        q["action"] = "ANDROID_ACTIVE_FRONTDESK"
-        q["timestamp"] = String(Int64(Date().timeIntervalSince1970 * 1000))
-        if !vip.isEmpty { q["vip"] = vip }
-        BaiduApi.apiThrottleLight()
-        let r2 = try BaiduApi.http("GET", "https://pan.baidu.com/api/report/user?" + sortedForm(q), ua: appUa(), timeout: 20)
-        guard let j2 = BaiduApi.jdict(r2.body) else { throw IOException("report/user 响应异常 (HTTP \(r2.code))") }
-        let encUinfo = BaiduApi.s(j2, "uinfo")
-        if encUinfo.isEmpty { throw IOException("report/user 未返回 uinfo") }
+        // 1.2.31: 非必需——该接口现对部分账号返回 errno -6（无 uinfo）。以前这里 throw → 通用路线全灭；
+        // 实测 report/user 失败时 locatedownload 照样按动态签名发直链（rand 不校验）→ 失败就 secret 留空继续。
         var secret = ""
-        do {
-            guard let raw = Data(base64Encoded: encUinfo, options: .ignoreUnknownCharacters) else { throw IOException("b64") }
-            let out = rc4(Array(uid.utf8), [UInt8](raw))
-            secret = String(bytes: out, encoding: .utf8) ?? ""
-        } catch {
-            throw IOException("uinfo 解密失败")
+        if !uid.isEmpty {
+            do {
+                var q = baseParams(devId, md5Hex(bduss))
+                q["channel"] = channel()
+                q["action"] = "ANDROID_ACTIVE_FRONTDESK"
+                q["timestamp"] = String(Int64(Date().timeIntervalSince1970 * 1000))
+                if !vip.isEmpty { q["vip"] = vip }
+                BaiduApi.apiThrottleLight()
+                let r2 = try BaiduApi.http("GET", "https://pan.baidu.com/api/report/user?" + sortedForm(q), ua: appUa(), timeout: 20)
+                if let j2 = BaiduApi.jdict(r2.body) {
+                    let encUinfo = BaiduApi.s(j2, "uinfo")
+                    if !encUinfo.isEmpty,
+                       let raw = Data(base64Encoded: encUinfo, options: .ignoreUnknownCharacters) {
+                        let out = rc4(Array(uid.utf8), [UInt8](raw))
+                        secret = String(bytes: out, encoding: .utf8) ?? ""
+                    }
+                    if secret.isEmpty {
+                        diagLine("identity: report/user 无 uinfo (errno \(BaiduApi.i(j2, "errno", 0))) → 继续(secret 空)")
+                    }
+                }
+            } catch {
+                secret = ""
+                diagLine("identity: report/user 异常 → 继续(secret 空)")
+            }
         }
 
         lock.lock()
@@ -351,5 +371,18 @@ enum BaiduSign {
         cacheAt = Date().timeIntervalSince1970
         lock.unlock()
         saveIdentityToDisk(bduss)   // 1.2.26
+    }
+
+    /// 1.2.31: 通用路线身份降级诊断（写 Documents/Download/pcdn_diag.log，与 TaskManager.pcdnDiag 同文件）
+    private static func diagLine(_ s: String) {
+        let url = TaskManager.shared.downloadDir().appendingPathComponent("pcdn_diag.log")
+        let line = "\(Int(Date().timeIntervalSince1970)) \(s)\n"
+        if let h = try? FileHandle(forWritingTo: url) {
+            _ = try? h.seekToEnd()
+            try? h.write(contentsOf: Data(line.utf8))
+            try? h.close()
+        } else {
+            try? line.write(to: url, atomically: true, encoding: .utf8)
+        }
     }
 }

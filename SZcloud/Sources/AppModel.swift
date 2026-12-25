@@ -1248,6 +1248,10 @@ final class AppModel: ObservableObject {
     func maybeRefreshBoostTickets() {
         if BaiduApi.cookie.isEmpty { return }
         if Date().timeIntervalSince1970 - boostTicketsAt < 30 { return }
+        // 1.2.31: 发起即记时。之前只在成功回调里更新 boostTicketsAt → getAssets 持续失败时
+        // ticker(0.5s) 每次都重发、任务在 global 队列里排队积压 → 曾把 assets 接口刷成 403 风暴（~48次/分）
+        // 并触发账号级 -6 风控。发起即节流后失败也安静 30s。
+        boostTicketsAt = Date().timeIntervalSince1970
         DispatchQueue.global().async {
             if let assets = try? BaiduApi.getAssets() {
                 DispatchQueue.main.async {
