@@ -817,11 +817,10 @@ struct PlayerScreen: View {
         for sc in scenes {
             notifyOrientationNeedsUpdate(sc)
             // iOS 16.1+：requestGeometryUpdate 之后还要再 setNeedsUpdateOfSupportedInterfaceOrientations 一次（先后各来一次）
+            // errorHandler 只在失败时被调用（参数非可选）→ 失败走老式 UIDevice 兜底
             sc.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { err in
-                if let err = err {
-                    PlayerDiag.log("geom err(\(mask.rawValue)): \(err.localizedDescription)")
-                    legacyForceOrientation(mask)
-                }
+                PlayerDiag.log("geom err(\(mask.rawValue)): \(err.localizedDescription)")
+                legacyForceOrientation(mask)
             }
             notifyOrientationNeedsUpdate(sc)
         }
