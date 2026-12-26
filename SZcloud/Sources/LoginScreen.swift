@@ -40,6 +40,7 @@ struct NativeLoginScreen: View {
     @State private var password = ""
     @State private var busy = false
     @State private var err = ""
+    @State private var verify: NativeLogin.VerifyRequest?   // 1.2.33: 400023 → 安全验证 WebView
 
     var body: some View {
         ZStack {
@@ -124,6 +125,9 @@ struct NativeLoginScreen: View {
                 Spacer()
             }
         }
+        .fullScreenCover(item: $verify) { v in
+            VerifyWebViewScreen(req: v, onCancel: { verify = nil })
+        }
     }
 
     private func doLogin() {
@@ -138,6 +142,12 @@ struct NativeLoginScreen: View {
                 DispatchQueue.main.async {
                     busy = false
                     completeLogin(cookie: ck)
+                }
+            } catch let vr as NativeLogin.VerifyRequest {
+                // 1.2.33: 400023（换设备/换账号）→ 弹 WebView 走短信安全验证
+                DispatchQueue.main.async {
+                    busy = false
+                    verify = vr
                 }
             } catch {
                 DispatchQueue.main.async {

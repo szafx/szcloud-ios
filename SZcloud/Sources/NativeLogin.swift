@@ -25,7 +25,7 @@ enum NativeLogin {
     private static let APPKEY = "0c2d71b9d3aee3947c59a7480df05e85"
     static let SAPICUID = "d2cc703ed0331dba42e260bf31e28ba4"
     private static let ZID = "dxDYsH_rwcF9bhCQ5Dn16R5Bt4tgSCYb12W6s09bBQvnmBZtjAniUpM1-1yMknxmmqkxVQRXc3l2bFii89hZkvQ"
-    private static let TCUID = "F6006EDFEC05ACCA3D8498E6041FE10EC2671E561FLLSBKJTSN"
+    static let TCUID = "F6006EDFEC05ACCA3D8498E6041FE10EC2671E561FLLSBKJTSN"
     private static let SAPI_UID = "136597924"
     private static let DI_KEY = Array("OaLhzOKTTQGLw8hP".utf8)
     private static let UA_SAPI = "netdisk_iPhone/13.40.0 (iPhone; iOS 16.2) sapi_ios/9.9.13"
@@ -38,6 +38,21 @@ enum NativeLogin {
         let message: String
         var errorDescription: String? { message }
         init(_ m: String) { message = m }
+    }
+
+    /// 1.2.33: 400023（换设备/换账号 → 强制安全验证）→ 带 gotoUrl + 登录会话 cookie 给 UI 弹 WKWebView。
+    /// authwidget 页面必须带「同一登录会话的 cookie」打开（cuid/BAIDUID/logTraceID…），
+    /// 不带 → /v3/api/auth/widget 回 110001 参数错误（页面显示「系统繁忙」）。
+    struct VerifyRequest: Error, Identifiable {
+        let id = UUID()
+        let gotoUrl: String
+        let cookies: [String: String]
+    }
+
+    /// 1.2.33 测试钩子：Prefs "loginCuidTest" 非空 → 登录 cookie 的 cuid 用它（触发 400023 验证流程真机自测）。
+    static func loginCuid() -> String {
+        let t = Prefs.pString("loginCuidTest", "")
+        return t.isEmpty ? SAPICUID : t
     }
 
     // MARK: - 对外入口
@@ -53,6 +68,22 @@ enum NativeLogin {
         let no = "\(errInfo["no"] ?? "")"
         let data = (resp["data"] as? [String: Any]) ?? [:]
         let bduss = (data["bduss"] as? String) ?? ""
+
+        // 1.2.33: 400023 → 抛 VerifyRequest（gotoUrl + 本次登录会话的 cookie）→ UI 弹 WebView 走短信验证
+        if no == "400023" {
+            let gu = (data["gotoUrl"] as? String) ?? (data["verifyUrl"] as? String) ?? ""
+            if !gu.isEmpty {
+                var ck: [String: String] = [:]
+                if let store = sess.configuration.httpCookieStorage {
+                    for c in (store.cookies ?? []) where c.domain.contains("baidu.com") {
+                        ck[c.name] = c.value
+                    }
+                }
+                ck["cuid"] = loginCuid()   // 必需：登录会话的 cuid（cookie 里必须一致）
+                throw VerifyRequest(gotoUrl: gu, cookies: ck)
+            }
+        }
+
         guard no == "0", !bduss.isEmpty else {
             throw LoginError(friendlyError(no: no, msg: (errInfo["msg"] as? String) ?? ""))
         }
@@ -61,7 +92,7 @@ enum NativeLogin {
         var parts = ["BDUSS=\(bduss)"]
         if !ptoken.isEmpty { parts.append("PTOKEN=\(ptoken)") }
         parts.append("BAIDU_TPL=netdisk")
-        parts.append("cuid=\(SAPICUID)")
+        parts.append("cuid=\(loginCuid())")
         parts.append("tcuid=\(TCUID)")
         return parts.joined(separator: "; ")
     }
@@ -186,7 +217,7 @@ enum NativeLogin {
         req.httpMethod = "POST"
         req.setValue(UA_SAPI, forHTTPHeaderField: "User-Agent")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        req.setValue("cuid=\(SAPICUID)", forHTTPHeaderField: "Cookie")
+        req.setValue("cuid=\(loginCuid())", forHTTPHeaderField: "Cookie")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         req.setValue("zh-CN,zh-Hans;q=0.9", forHTTPHeaderField: "Accept-Language")
         req.setValue("*/*", forHTTPHeaderField: "Accept")
