@@ -33,6 +33,10 @@ enum NativeLogin {
     private static let CAP_AK = "1e3f2dd1c81f2075171a547893391274"
     private static let RSA_N_HEX = "b3c61ebba4659c4ce3639287ee871f1f48f7930ea977991c7afe3cc442fea49643212e7d570c853f368065cc57a2014666da8ae7d493fd47d171c0d894eee3ed7f99f6798b7ffd7b5873227038ad23e3197631a8cb642213b9f27d4901ab0d92bfa27542ae890855396ed92775255c977f5c302f1e7ed4b1e369c12cb6b1822f"
     private static let LOGIN_INTERFACE = "https://wappass.baidu.com/wp/api/login"
+    /// 1.2.35: 短信登录/安全验证用的 sf_zid（与 di 里 ZID 不同的设备值，抓包实证恒定）
+    private static let SF_ZID = "dxDYsH_rwcF9bhCQ5Dn16R5Bt4tgSCYb12W6s09bBQvne7cvppveiF1IjHyemgM6czEE8pGOIwaA4lnxYDS40mQ"
+    /// 1.2.35: authwidget HTTP 接口（参考 1.2.33 webview 抓包）用的 UA
+    private static let UA_VERIFY = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
 
     struct LoginError: LocalizedError {
         let message: String
@@ -40,12 +44,15 @@ enum NativeLogin {
         init(_ m: String) { message = m }
     }
 
-    /// 1.2.33: 400023（换设备/换账号 → 强制安全验证）→ 带 gotoUrl + 登录会话 cookie 给 UI 弹 WKWebView。
-    /// authwidget 页面必须带「同一登录会话的 cookie」打开（cuid/BAIDUID/logTraceID…），
-    /// 不带 → /v3/api/auth/widget 回 110001 参数错误（页面显示「系统繁忙」）。
+    /// 1.2.33: 400023（换设备/换账号 → 强制安全验证）→ 抛给 UI。
+    /// 1.2.35: 改纯 HTTP 直连 authwidget 接口（get/send/check → loginProxy 的 xml → bduss），不再用 WebView。
+    /// 注意：authwidget 接口必须带「同一登录会话的 cookie」（cuid/BAIDUID/logTraceID…），
+    /// 不带 → /v3/api/auth/widget 回 110001 参数错误。
     struct VerifyRequest: Error, Identifiable {
         let id = UUID()
         let gotoUrl: String
+        let authid: String
+        let loginProxy: String
         let cookies: [String: String]
     }
 
@@ -69,7 +76,7 @@ enum NativeLogin {
         let data = (resp["data"] as? [String: Any]) ?? [:]
         let bduss = (data["bduss"] as? String) ?? ""
 
-        // 1.2.33: 400023 → 抛 VerifyRequest（gotoUrl + 本次登录会话的 cookie）→ UI 弹 WebView 走短信验证
+        // 1.2.33: 400023 → 抛 VerifyRequest（gotoUrl + authid + loginProxy + 本次登录会话的 cookie）
         if no == "400023" {
             let gu = (data["gotoUrl"] as? String) ?? (data["verifyUrl"] as? String) ?? ""
             if !gu.isEmpty {
@@ -80,7 +87,9 @@ enum NativeLogin {
                     }
                 }
                 ck["cuid"] = loginCuid()   // 必需：登录会话的 cuid（cookie 里必须一致）
-                throw VerifyRequest(gotoUrl: gu, cookies: ck)
+                let authid = queryValue(gu, "authid")
+                let proxy = (data["loginProxy"] as? String) ?? ""
+                throw VerifyRequest(gotoUrl: gu, authid: authid, loginProxy: proxy, cookies: ck)
             }
         }
 
@@ -301,14 +310,24 @@ enum NativeLogin {
         return s
     }
 
-    private static func diEncrypt(_ interface: String) -> String {
-        var buf = Array(buildDiPlain(interface).utf8)
+    /// 1.2.35: "<iv>_<b64密文>_<md5尾6>" 封装（di / pis_di 共用；空格 pad 到 16 字节）
+    private static func diSeal(_ plain: String) -> String {
+        var buf = Array(plain.utf8)
         if buf.count % 16 != 0 { buf += [UInt8](repeating: 0x20, count: 16 - buf.count % 16) }
         let iv = genIV()
         guard let ct = aesCbcEnc(buf, key: DI_KEY, iv: Array(iv.utf8)) else { return "" }
         let mid = Data(ct).base64EncodedString()
         let tail = String(BaiduApi.md5Hex(iv + "_" + mid + "_check").prefix(6))
         return iv + "_" + mid + "_" + tail
+    }
+
+    private static func diEncrypt(_ interface: String, sms: Bool = false) -> String {
+        diSeal(buildDiPlain(interface, sms: sms))
+    }
+
+    /// 1.2.35: 短信登录链的 pis_di = AES({"sf_zid": SF_ZID})（官方抓包解密所得）
+    private static func pisDi() -> String {
+        diSeal("{\"sf_zid\":\"\(SF_ZID)\"}")
     }
 
     private static func aesCbcEnc(_ data: [UInt8], key: [UInt8], iv: [UInt8]) -> [UInt8]? {
@@ -331,7 +350,9 @@ enum NativeLogin {
     }
 
     /// di 明文 = 40 个字段（39 + 尾空）用 \x01 连接、末尾再加 \x01
-    private static func buildDiPlain(_ interface: String) -> String {
+    /// 1.2.35: sms=true 时切「短信登录 di」变体（抓包解密对照）：sharedUidCount=1、sharedUids=136597924、
+    /// currentLoginUid 留空、zid=SF_ZID
+    private static func buildDiPlain(_ interface: String, sms: Bool = false) -> String {
         let used = Prefs.diUsedTimes + 1
         Prefs.diUsedTimes = used
         let dk = diskKB()
@@ -344,11 +365,11 @@ enum NativeLogin {
             "ios",                                             // 5 systemType
             SAPICUID,                                          // 6 cuid
             "netdisk",                                         // 7 tpl
-            "0",                                               // 8 sharedUidCount
-            "",                                                // 9 sharedUids
+            sms ? "1" : "0",                                   // 8 sharedUidCount
+            sms ? SAPI_UID : "",                               // 9 sharedUids
             interface,                                         // 10 interface
             String(used),                                      // 11 usedTimes
-            SAPI_UID,                                          // 12 currentLoginUid
+            sms ? "" : SAPI_UID,                               // 12 currentLoginUid
             "WIFI",                                            // 13 getNetWorkStates
             "false",                                           // 14 currentAcbd
             "",                                                // 15 getWiFiInfo
@@ -370,7 +391,7 @@ enum NativeLogin {
             "",                                                // 31
             "",                                                // 32
             "",                                                // 33
-            ZID,                                               // 34 zid
+            sms ? SF_ZID : ZID,                                // 34 zid
             "9.9.13",                                          // 35
             "",                                                // 36
             "1.8.10",                                          // 37 biometricSDKVersion
@@ -418,5 +439,248 @@ enum NativeLogin {
             }
         }
         return fallback.isEmpty ? "fe80::1" : fallback
+    }
+}
+
+// MARK: - 1.2.35: 400023 安全验证（authwidget HTTP 直连，无 WebView）
+
+extension NativeLogin {
+    /// 从 URL query 里取一个参数（如 authid）
+    static func queryValue(_ urlStr: String, _ name: String) -> String {
+        guard let comps = URLComponents(string: urlStr) else { return "" }
+        return comps.queryItems?.first(where: { $0.name == name })?.value ?? ""
+    }
+
+    private static func verifyCookieHeader(_ v: VerifyRequest) -> String {
+        v.cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    private static func widgetPost(_ v: VerifyRequest, _ body: [String: Any]) throws -> [String: Any] {
+        guard let url = URL(string: "https://wappass.baidu.com/v3/api/auth/widget?bankcheck=1") else {
+            throw LoginError("URL 非法")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(UA_VERIFY, forHTTPHeaderField: "User-Agent")
+        req.setValue(v.gotoUrl, forHTTPHeaderField: "Referer")
+        req.setValue(verifyCookieHeader(v), forHTTPHeaderField: "Cookie")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (_, t) = try send(makeSession(), req)
+        guard let j = jdict(t) else { throw LoginError("安全验证响应异常") }
+        return j
+    }
+
+    /// action=get → 返回打码手机号（methodsInfo 里的 mobile）
+    static func verifyGet(_ v: VerifyRequest) throws -> String {
+        let j = try widgetPost(v, [
+            "tpl": "netdisk", "client": "ios", "clientfrom": "native", "authid": v.authid,
+            "action": "get", "authScene": "login_force_verify", "callback": "",
+            "authParams": ["supportThirdList": [], "upsms_tel": "", "dxmAuth": 0,
+                           "clientPasskeysEnable": 0, "nfczid": ""],
+            "lang": "zh_CN",
+        ])
+        let code = (j["code"] as? NSNumber)?.intValue ?? -1
+        if code != 110000 { throw LoginError("安全验证初始化失败（\(code)）") }
+        let data = (j["data"] as? [String: Any]) ?? [:]
+        if let methods = data["methodsInfo"] as? [[String: Any]] {
+            for m in methods {
+                if let mm = m["methods"] as? [String: Any],
+                   let mob = mm["mobile"] as? [String: Any],
+                   let info = mob["info"] as? [String: Any],
+                   let s = info["mobile"] as? String, !s.isEmpty {
+                    return s
+                }
+            }
+        }
+        return ""
+    }
+
+    /// action=send → 发短信验证码
+    static func verifySend(_ v: VerifyRequest) throws {
+        let j = try widgetPost(v, [
+            "tpl": "netdisk", "client": "ios", "clientfrom": "native", "authid": v.authid,
+            "authField": "mobile", "authType": "check", "action": "send",
+            "authParams": ["banktype": "", "type": "vcode", "secret": ""], "sup624": 1,
+            "lang": "zh_CN",
+        ])
+        let code = (j["code"] as? NSNumber)?.intValue ?? -1
+        if code != 110000 { throw LoginError("验证码发送失败（\(code)）") }
+    }
+
+    /// action=check → 成功后 GET loginProxy → xml 里 <bduss>/<ptoken> → 返回 app cookie
+    static func verifyCheck(_ v: VerifyRequest, code: String) throws -> String {
+        let j = try widgetPost(v, [
+            "tpl": "netdisk", "client": "ios", "clientfrom": "native", "authid": v.authid,
+            "authField": "mobile", "authType": "check", "action": "check",
+            "authParams": ["sign": "", "channelId": "", "vcode": code, "upsms_tel": ""],
+            "lang": "zh_CN",
+        ])
+        let rc = (j["code"] as? NSNumber)?.intValue ?? -1
+        if rc != 110000 { throw LoginError("验证码错误或已过期（\(rc)）") }
+        guard !v.loginProxy.isEmpty, let u = URL(string: v.loginProxy) else {
+            throw LoginError("缺少 loginProxy")
+        }
+        var req = URLRequest(url: u)
+        req.setValue(UA_VERIFY, forHTTPHeaderField: "User-Agent")
+        req.setValue(verifyCookieHeader(v), forHTTPHeaderField: "Cookie")
+        let (_, body) = try send(makeSession(), req)
+        let bd = firstMatch(body, "<bduss>(.*?)</bduss>")
+        let pt = firstMatch(body, "<ptoken>(.*?)</ptoken>")
+        guard !bd.isEmpty else { throw LoginError("验证已通过但未取到 BDUSS") }
+        Prefs.nativeLogin = true
+        var parts = ["BDUSS=\(bd)"]
+        if !pt.isEmpty { parts.append("PTOKEN=\(pt)") }
+        parts.append("BAIDU_TPL=netdisk")
+        parts.append("cuid=\(loginCuid())")
+        parts.append("tcuid=\(TCUID)")
+        return parts.joined(separator: "; ")
+    }
+
+    private static func firstMatch(_ s: String, _ pattern: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else { return "" }
+        let ns = s as NSString
+        if let m = re.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges > 1 {
+            return ns.substring(with: m.range(at: 1))
+        }
+        return ""
+    }
+}
+
+// MARK: - 1.2.35: 短信验证码登录（官方客户端同款）
+// 抓包复刻：historylist(BDUSS→uid) → /v3/login/api/check → cap/init → POST /wp/api/login/sms（35 字段）
+//   → 用户输码 → POST /wp/api/login + smsvc（33 字段）→ bduss/ptoken
+// 关键点：username 固定 = RSA_le("encrypted_placeholder")（发码）/ RSA_le(b64("encrypted_placeholder"))（登录）
+//         pis_di = AES({"sf_zid": SF_ZID})；di = sms 变体（interface=/wp/api/login/sms 或 /wp/api/login）
+
+extension NativeLogin {
+    struct SmsAccount: Identifiable {
+        let id = UUID()
+        let uid: String
+        let displayName: String
+        let maskedMobile: String
+    }
+
+    private static func smsFormPost(_ path: String, _ p: [String: String]) throws -> [String: Any] {
+        var q = p
+        q["sig"] = genSig(p)
+        guard let url = URL(string: "https://wappass.baidu.com" + path) else { throw LoginError("URL 非法") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(UA_SAPI, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = formBody(q).data(using: .utf8)
+        let (_, body) = try send(makeSession(), req)
+        guard let j = jdict(body) else { throw LoginError("响应异常") }
+        return j
+    }
+
+    /// historylist（naHistoryBdussList = 上次登录的 BDUSS）→ 最近登录账号（uid 供后续 check/send/login 用）
+    static func smsHistory(seedBduss: String) throws -> [SmsAccount] {
+        let ts = String(Int(Date().timeIntervalSince1970) - 3600)
+        let hist = "[{\"loginType\":\"sms\",\"bduss\":\"\(seedBduss)\",\"time\":\"\(ts)\"}]"
+        let j = try smsFormPost("/v3/api/login/historylist", [
+            "client": "ios", "hasOneKeyLoginAbility": "true", "clientfrom": "native",
+            "maskedMobile": "", "recentLoginUid": "", "nalogin": "1", "historyDowngrade": "1",
+            "naHistoryBdussList": hist, "tpl": "netdisk",
+        ])
+        let data = (j["data"] as? [String: Any]) ?? [:]
+        var out: [SmsAccount] = []
+        for it in (data["historyList"] as? [[String: Any]]) ?? [] {
+            let uid = (it["uid"] as? String) ?? ""
+            if uid.isEmpty { continue }
+            out.append(SmsAccount(uid: uid,
+                                  displayName: (it["displayname"] as? String) ?? "",
+                                  maskedMobile: (it["maskedMobile"] as? String) ?? ""))
+        }
+        return out
+    }
+
+    private static func smsCheckCall(uid: String) {
+        _ = try? smsFormPost("/v3/login/api/check", [
+            "client": "ios", "uid": uid, "time": String(Int(Date().timeIntervalSince1970)),
+            "nalogin": "1", "type": "living",
+            "tt": String(Int(Date().timeIntervalSince1970 * 1000)), "tpl": "netdisk",
+        ])
+    }
+
+    /// 发短信验证码（/wp/api/login/sms，35 字段官方同款）
+    static func smsSend(uid: String) throws {
+        let sess = makeSession()
+        let cap = try capInit(sess)
+        smsCheckCall(uid: uid)
+        let now = Date().timeIntervalSince1970
+        var p: [String: String] = [
+            "encryptedType": "living",
+            "session_id": BaiduApi.md5Hex(UUID().uuidString + String(Int64(now * 1000))),
+            "uid": uid, "logLoginType": "sdk_login", "zid": SF_ZID, "liveAbility": "1",
+            "encryptedId": uid, "enableExternalWeb": "0", "sdk_version": "9.9.13", "lang": "zh-cn",
+            "pis_di": pisDi(), "cuid": SAPICUID, "support_photo": "1", "svcd": "1",
+            "k": cap.tk, "sdkversion": "9.9.13", "clientid": SAPICUID, "adapter": "3",
+            "client": "ios", "vstrswitch": "1", "clientfrom": "native", "scanface": "1",
+            "username": encryptString("encrypted_placeholder", isBase64: false),
+            "isEncrypted": "1", "supFaceLogin": "1", "tpl": "netdisk", "appid": "1",
+            "s": cap.ds, "cv": "170601", "t": String(Int64(now * 1000)), "nalogin": "1",
+            "time": String(Int64(now)),
+            "di": diEncrypt("https://wappass.baidu.com/wp/api/login/sms", sms: true),
+            "app_version": "13.40.0", "alg": "v3",
+        ]
+        p["sig"] = genSig(p)
+        guard let url = URL(string: "https://wappass.baidu.com/wp/api/login/sms") else { throw LoginError("URL 非法") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(UA_SAPI, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = formBody(p).data(using: .utf8)
+        let (_, body) = try send(sess, req)
+        guard let j = jdict(body) else { throw LoginError("发码响应异常") }
+        let ei = (j["errInfo"] as? [String: Any]) ?? [:]
+        if "\(ei["no"] ?? "")" != "0" {
+            throw LoginError("验证码发送失败（\(ei["no"] ?? "?")）")
+        }
+    }
+
+    /// 验证码登录（/wp/api/login + smsvc，33 字段）→ 返回 app cookie
+    static func smsLogin(uid: String, code: String) throws -> String {
+        let sess = makeSession()
+        let cap = try capInit(sess)
+        let now = Date().timeIntervalSince1970
+        var p: [String: String] = [
+            "encryptedType": "living",
+            "session_id": BaiduApi.md5Hex(UUID().uuidString + String(Int64(now * 1000))),
+            "uid": uid, "logLoginType": "sdk_login", "liveAbility": "1", "encryptedId": uid,
+            "enableExternalWeb": "0", "lang": "zh-cn", "pis_di": pisDi(), "svcd": "1",
+            "sdkversion": "9.9.13", "adapter": "3", "client": "ios", "vstrswitch": "1",
+            "clientfrom": "native", "scanface": "1",
+            "username": encryptString("encrypted_placeholder", isBase64: true),
+            "isEncrypted": "1", "supFaceLogin": "1", "tpl": "netdisk", "appid": "1",
+            "cv": "170601", "t": String(Int64(now * 1000)), "time": String(Int64(now)),
+            "nalogin": "1", "naLogin": "1", "needNaNextUrl": "1", "sms": "1", "smsvc": code,
+            "di": diEncrypt("https://wappass.baidu.com/wp/api/login", sms: true),
+            "app_version": "13.40.0", "alg": "v3",
+        ]
+        p["sig"] = genSig(p)
+        guard let url = URL(string: "https://wappass.baidu.com/wp/api/login") else { throw LoginError("URL 非法") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(UA_SAPI, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = formBody(p).data(using: .utf8)
+        let (_, body) = try send(sess, req)
+        guard let j = jdict(body) else { throw LoginError("登录响应异常") }
+        let ei = (j["errInfo"] as? [String: Any]) ?? [:]
+        let data = (j["data"] as? [String: Any]) ?? [:]
+        let bduss = (data["bduss"] as? String) ?? ""
+        guard "\(ei["no"] ?? "")" == "0", !bduss.isEmpty else {
+            throw LoginError("验证码登录失败（\(ei["no"] ?? "?")）")
+        }
+        let ptoken = (data["ptoken"] as? String) ?? ""
+        Prefs.nativeLogin = true
+        var parts = ["BDUSS=\(bduss)"]
+        if !ptoken.isEmpty { parts.append("PTOKEN=\(ptoken)") }
+        parts.append("BAIDU_TPL=netdisk")
+        parts.append("cuid=\(SAPICUID)")
+        parts.append("tcuid=\(TCUID)")
+        return parts.joined(separator: "; ")
     }
 }

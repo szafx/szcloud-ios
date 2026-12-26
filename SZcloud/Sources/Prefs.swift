@@ -94,4 +94,10 @@ enum Prefs {
         get { d.string(forKey: "signIdentity") ?? "" }
         set { d.set(newValue, forKey: "signIdentity") }
     }
+    /// 1.2.35: 短信验证码登录的「种子 BDUSS」——historylist 的 naHistoryBdussList 用它换 uid。
+    /// 登录成功后自动保存（退出登录也不清，登录期间服务端会话仍有效）
+    static var smsSeedBduss: String {
+        get { d.string(forKey: "smsSeedBduss") ?? "" }
+        set { d.set(newValue, forKey: "smsSeedBduss") }
+    }
 }
