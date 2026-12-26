@@ -126,7 +126,15 @@ struct NativeLoginScreen: View {
             }
         }
         .fullScreenCover(item: $verify) { v in
-            VerifyWebViewScreen(req: v, onCancel: { verify = nil })
+            VerifyWebViewScreen(req: v, onCancel: { verify = nil }, onSuccess: { ck in
+                // 1.2.34: 先关 verify 的 cover（verify=nil），等它退场后再 completeLogin(showLogin=false)。
+                // 1.2.33 直接在 onSuccess 里 completeLogin → 嵌套 fullScreenCover 关闭撞车 → 卡在登录表单。
+                Prefs.nativeLogin = true
+                verify = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    completeLogin(cookie: ck)
+                }
+            })
         }
     }
 

@@ -13,13 +13,11 @@ import WebKit
 struct VerifyWebViewScreen: View {
     let req: NativeLogin.VerifyRequest
     let onCancel: () -> Void
+    let onSuccess: (String) -> Void
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            VerifyWebView(req: req, onSuccess: { ck in
-                Prefs.nativeLogin = true   // 验证后拿到的 BDUSS 是 app 会话（需要 iPhone UA）
-                completeLogin(cookie: ck)
-            })
+            VerifyWebView(req: req, onSuccess: onSuccess)
             .ignoresSafeArea()
             VStack {
                 HStack {
