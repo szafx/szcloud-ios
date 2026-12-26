@@ -169,7 +169,7 @@ struct SmsVerifyScreen: View {
     }
 }
 
-// MARK: - 短信验证码登录（官方同款流程）
+// MARK: - 短信验证码登录（官方同款流程 + 1.2.41 手机号登录）
 
 struct SmsLoginScreen: View {
     let onBack: () -> Void
@@ -180,6 +180,9 @@ struct SmsLoginScreen: View {
     @State private var err = ""
     @State private var sent = false
     @State private var code = ""
+    @State private var phone = ""
+    @State private var sentIsPhone = false   // 已发码目标：手机号 or 最近登录账号
+    @State private var sentUid = ""
     @State private var countdown = 0
     @State private var timer: Timer?
 
@@ -210,34 +213,51 @@ struct SmsLoginScreen: View {
                     .font(.system(size: 22, weight: .bold))
                     .foregroundColor(C.textMain)
 
-                if !loaded {
-                    Text("加载最近登录账号…")
+                // 1.2.41: 手机号直接登录（官方手机号验证码流程；新设备不用先密码登录）
+                if sent && sentIsPhone {
+                    Text("已向 \(phone) 发送验证码")
                         .font(.system(size: 14))
                         .foregroundColor(C.textGray)
-                } else if let acc = accounts.first {
-                    Text("账号：\(acc.displayName)")
-                        .font(.system(size: 14))
-                        .foregroundColor(C.textGray)
+                } else {
+                    TextField("手机号", text: $phone)
+                        .keyboardType(.numberPad)
+                        .textInputAutocapitalization(.never)
+                        .font(.system(size: 16))
+                        .foregroundColor(C.textMain)
+                        .padding(.horizontal, 14)
+                        .frame(height: 48)
+                        .background(C.sectionGray)
+                        .cornerRadius(10)
+                }
 
-                    if sent {
-                        TextField("短信验证码", text: $code)
-                            .keyboardType(.numberPad)
-                            .textInputAutocapitalization(.never)
-                            .font(.system(size: 16))
-                            .foregroundColor(C.textMain)
-                            .padding(.horizontal, 14)
-                            .frame(height: 48)
-                            .background(C.sectionGray)
-                            .cornerRadius(10)
-                    }
+                Button(action: sendPhone) {
+                    Text(busy ? "发送中…" : (countdown > 0 ? "重新发送（\(countdown)s）" : "获取验证码"))
+                        .font(.system(size: 13))
+                        .foregroundColor(countdown > 0 ? C.textHint : C.link)
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(countdown > 0 || busy)
 
-                    if !err.isEmpty {
-                        Text(err)
-                            .font(.system(size: 12))
-                            .foregroundColor(C.redErr)
-                    }
+                if sent {
+                    TextField("短信验证码", text: $code)
+                        .keyboardType(.numberPad)
+                        .textInputAutocapitalization(.never)
+                        .font(.system(size: 16))
+                        .foregroundColor(C.textMain)
+                        .padding(.horizontal, 14)
+                        .frame(height: 48)
+                        .background(C.sectionGray)
+                        .cornerRadius(10)
+                }
 
-                    Button(action: { submit(acc) }) {
+                if !err.isEmpty {
+                    Text(err)
+                        .font(.system(size: 12))
+                        .foregroundColor(C.redErr)
+                }
+
+                if sent {
+                    Button(action: submit) {
                         Text(busy ? "登录中…" : "登录")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.white)
@@ -247,20 +267,29 @@ struct SmsLoginScreen: View {
                             .cornerRadius(24)
                     }
                     .disabled(code.count < 4 || busy)
-
-                    Button(action: { resend(acc) }) {
-                        Text(countdown > 0 ? "重新发送（\(countdown)s）" : (sent ? "重新发送验证码" : "发送验证码"))
-                            .font(.system(size: 13))
-                            .foregroundColor(countdown > 0 ? C.textHint : C.link)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .disabled(countdown > 0 || busy)
-                } else {
-                    Text("没有可用的最近登录账号，请用账号密码登录")
-                        .font(.system(size: 14))
-                        .foregroundColor(C.textGray)
                 }
 
+                // 最近登录账号（有种子 BDUSS 时）：点一下直接给该账号发码（老路径，1.2.35）
+                if !accounts.isEmpty {
+                    Text("最近登录账号")
+                        .font(.system(size: 12))
+                        .foregroundColor(C.textHint)
+                        .padding(.top, 4)
+                    ForEach(accounts) { acc in
+                        HStack {
+                            Text("账号：\(acc.displayName)")
+                                .font(.system(size: 14))
+                                .foregroundColor(C.textMain)
+                            Spacer()
+                            Text(sent && !sentIsPhone && sentUid == acc.uid ? "已发送" : "发验证码")
+                                .font(.system(size: 13))
+                                .foregroundColor(C.link)
+                        }
+                        .frame(height: 42)
+                        .contentShape(Rectangle())
+                        .onTapGesture { sendAcc(acc) }
+                    }
+                }
                 Spacer()
                 Spacer()
             }
@@ -274,37 +303,36 @@ struct SmsLoginScreen: View {
     }
 
     private func load() {
-        guard !loaded, !busy else { return }
-        busy = true
+        guard !loaded else { return }
+        loaded = true
+        // 1.2.41: 没种子 BDUSS 也能手机号登录 → historylist 只在有种子时拉「最近登录账号」快捷项
         let seed = Prefs.smsSeedBduss
+        guard !seed.isEmpty else { return }
         DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                let acc = try NativeLogin.smsHistory(seedBduss: seed)
-                DispatchQueue.main.async {
-                    accounts = acc
-                    loaded = true
-                    busy = false
-                    if acc.isEmpty { err = "没有可用的最近登录账号，请用账号密码登录" }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    loaded = true
-                    busy = false
-                    err = error.localizedDescription
-                }
+            let acc = (try? NativeLogin.smsHistory(seedBduss: seed)) ?? []
+            DispatchQueue.main.async {
+                accounts = acc
             }
         }
     }
 
-    private func resend(_ acc: NativeLogin.SmsAccount) {
+    private func sendPhone() {
+        guard countdown == 0, !busy else { return }
+        let p = phone.trimmingCharacters(in: .whitespaces)
+        guard p.count == 11, p.allSatisfy({ $0.isNumber }) else {
+            err = "请输入 11 位手机号"
+            return
+        }
         busy = true
         err = ""
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                try NativeLogin.smsSend(uid: acc.uid)
+                try NativeLogin.smsSendPhone(p)
                 DispatchQueue.main.async {
                     busy = false
                     sent = true
+                    sentIsPhone = true
+                    sentUid = ""
                     beginCountdown()
                 }
             } catch {
@@ -316,14 +344,41 @@ struct SmsLoginScreen: View {
         }
     }
 
-    private func submit(_ acc: NativeLogin.SmsAccount) {
-        let c = code.trimmingCharacters(in: .whitespaces)
-        guard c.count >= 4 else { err = "请输入短信验证码"; return }
+    private func sendAcc(_ acc: NativeLogin.SmsAccount) {
+        guard countdown == 0, !busy else { return }
         busy = true
         err = ""
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let ck = try NativeLogin.smsLogin(uid: acc.uid, code: c)
+                try NativeLogin.smsSend(uid: acc.uid)
+                DispatchQueue.main.async {
+                    busy = false
+                    sent = true
+                    sentIsPhone = false
+                    sentUid = acc.uid
+                    beginCountdown()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    busy = false
+                    err = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func submit() {
+        let c = code.trimmingCharacters(in: .whitespaces)
+        guard c.count >= 4 else { err = "请输入短信验证码"; return }
+        busy = true
+        err = ""
+        let isPhone = sentIsPhone
+        let uid = sentUid
+        let ph = phone
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let ck = isPhone ? try NativeLogin.smsLoginPhone(ph, code: c)
+                                 : try NativeLogin.smsLogin(uid: uid, code: c)
                 DispatchQueue.main.async {
                     busy = false
                     completeLogin(cookie: ck)

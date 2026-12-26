@@ -683,4 +683,100 @@ extension NativeLogin {
         parts.append("tcuid=\(TCUID)")
         return parts.joined(separator: "; ")
     }
+
+    // MARK: - 1.2.41: 手机号 + 短信验证码登录（官方「手机号登录」流程；新设备/换号不用先有历史登录）
+
+    /// 发码：uid/encryptedId 置空，username = RSA_le(手机号明文)。
+    /// PC 实测：RSA(手机号)+uid='' → errInfo 0「发送成功」；RSA(b64(手机号)) → 230051 手机号格式错误。
+    static func smsSendPhone(_ phone: String) throws {
+        let sess = makeSession()
+        let cap = try capInit(sess)
+        let now = Date().timeIntervalSince1970
+        var p: [String: String] = [
+            "encryptedType": "living",
+            "session_id": BaiduApi.md5Hex(UUID().uuidString + String(Int64(now * 1000))),
+            "uid": "", "logLoginType": "sdk_login", "zid": SF_ZID, "liveAbility": "1",
+            "encryptedId": "", "enableExternalWeb": "0", "sdk_version": "9.9.13", "lang": "zh-cn",
+            "pis_di": pisDi(), "cuid": SAPICUID, "support_photo": "1", "svcd": "1",
+            "k": cap.tk, "sdkversion": "9.9.13", "clientid": SAPICUID, "adapter": "3",
+            "client": "ios", "vstrswitch": "1", "clientfrom": "native", "scanface": "1",
+            "username": encryptString(phone, isBase64: false),
+            "isEncrypted": "1", "supFaceLogin": "1", "tpl": "netdisk", "appid": "1",
+            "s": cap.ds, "cv": "170601", "t": String(Int64(now * 1000)), "nalogin": "1",
+            "time": String(Int64(now)),
+            "di": diEncrypt("https://wappass.baidu.com/wp/api/login/sms", sms: true),
+            "app_version": "13.40.0", "alg": "v3",
+        ]
+        p["sig"] = genSig(p)
+        guard let url = URL(string: "https://wappass.baidu.com/wp/api/login/sms") else { throw LoginError("URL 非法") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(UA_SAPI, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = formBody(p).data(using: .utf8)
+        let (_, body) = try send(sess, req)
+        guard let j = jdict(body) else { throw LoginError("发码响应异常") }
+        let ei = (j["errInfo"] as? [String: Any]) ?? [:]
+        if "\(ei["no"] ?? "")" != "0" {
+            throw LoginError("验证码发送失败（\(ei["no"] ?? "?") \(ei["msg"] as? String ?? "")）")
+        }
+    }
+
+    /// 手机号 + 验证码 → 登录。username 编码两候选：先 RSA_le(b64(手机号))（与 /wp/api/login 的占位符流程、
+    /// 密码登录一致），失败再试 RSA_le(手机号)（与发码步一致）。都失败时抛第一个（主猜测）的错误。
+    static func smsLoginPhone(_ phone: String, code: String) throws -> String {
+        var first = ""
+        for isB64 in [true, false] {
+            do {
+                return try smsLoginPost(uid: "", username: encryptString(phone, isBase64: isB64), code: code)
+            } catch let e as LoginError {
+                if first.isEmpty { first = e.message }
+            }
+        }
+        throw LoginError(first.isEmpty ? "验证码登录失败" : first)
+    }
+
+    /// /wp/api/login + smsvc 的公共 POST 与收尾（返回 app cookie）
+    private static func smsLoginPost(uid: String, username: String, code: String) throws -> String {
+        let sess = makeSession()
+        _ = try capInit(sess)
+        let now = Date().timeIntervalSince1970
+        var p: [String: String] = [
+            "encryptedType": "living",
+            "session_id": BaiduApi.md5Hex(UUID().uuidString + String(Int64(now * 1000))),
+            "uid": uid, "logLoginType": "sdk_login", "liveAbility": "1", "encryptedId": uid,
+            "enableExternalWeb": "0", "lang": "zh-cn", "pis_di": pisDi(), "svcd": "1",
+            "sdkversion": "9.9.13", "adapter": "3", "client": "ios", "vstrswitch": "1",
+            "clientfrom": "native", "scanface": "1",
+            "username": username,
+            "isEncrypted": "1", "supFaceLogin": "1", "tpl": "netdisk", "appid": "1",
+            "cv": "170601", "t": String(Int64(now * 1000)), "time": String(Int64(now)),
+            "nalogin": "1", "naLogin": "1", "needNaNextUrl": "1", "sms": "1", "smsvc": code,
+            "di": diEncrypt("https://wappass.baidu.com/wp/api/login", sms: true),
+            "app_version": "13.40.0", "alg": "v3",
+        ]
+        p["sig"] = genSig(p)
+        guard let url = URL(string: "https://wappass.baidu.com/wp/api/login") else { throw LoginError("URL 非法") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(UA_SAPI, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = formBody(p).data(using: .utf8)
+        let (_, body) = try send(sess, req)
+        guard let j = jdict(body) else { throw LoginError("登录响应异常") }
+        let ei = (j["errInfo"] as? [String: Any]) ?? [:]
+        let data = (j["data"] as? [String: Any]) ?? [:]
+        let bduss = (data["bduss"] as? String) ?? ""
+        guard "\(ei["no"] ?? "")" == "0", !bduss.isEmpty else {
+            throw LoginError("验证码登录失败（\(ei["no"] ?? "?") \(ei["msg"] as? String ?? "")）")
+        }
+        let ptoken = (data["ptoken"] as? String) ?? ""
+        Prefs.nativeLogin = true
+        var parts = ["BDUSS=\(bduss)"]
+        if !ptoken.isEmpty { parts.append("PTOKEN=\(ptoken)") }
+        parts.append("BAIDU_TPL=netdisk")
+        parts.append("cuid=\(SAPICUID)")
+        parts.append("tcuid=\(TCUID)")
+        return parts.joined(separator: "; ")
+    }
 }

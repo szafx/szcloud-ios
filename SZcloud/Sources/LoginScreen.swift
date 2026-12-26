@@ -124,22 +124,14 @@ struct NativeLoginScreen: View {
                     }
                     .disabled(account.isEmpty || password.isEmpty || busy)
 
-                    // 1.2.35: 短信验证码登录入口（有种子 BDUSS 才有 —— historylist 需要它换 uid）
-                    if !Prefs.smsSeedBduss.isEmpty {
-                        Button(action: { smsLogin = true }) {
-                            Text("短信验证码登录")
-                                .font(.system(size: 13))
-                                .foregroundColor(C.link)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .padding(.top, 2)
-                    } else {
-                        Text("短信验证码登录：首次使用请先用账号密码登录一次")
-                            .font(.system(size: 11))
-                            .foregroundColor(C.textHint)
+                    // 1.2.41: 短信验证码登录入口常显 —— 手机号+验证码直接登录（官方手机号登录流程，不需要先有历史登录）
+                    Button(action: { smsLogin = true }) {
+                        Text("短信验证码登录")
+                            .font(.system(size: 13))
+                            .foregroundColor(C.link)
                             .frame(maxWidth: .infinity)
-                            .padding(.top, 2)
                     }
+                    .padding(.top, 2)
 
                     Text("提示：登录方式与官方 App 同源（SAPI），登录后下载权限与 App 一致。")
                         .font(.system(size: 11))
