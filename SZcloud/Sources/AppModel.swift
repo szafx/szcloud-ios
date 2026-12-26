@@ -196,10 +196,18 @@ final class AppModel: ObservableObject {
                     self.loading = false
                     self.currentFiles = []
                     self.applyView()
-                    if let msg = (error as? IOException)?.message ?? Optional(error.localizedDescription) {
-                        self.emptyText = "加载失败：" + msg
-                        self.emptyVisible = true
+                    let msg = (error as? IOException)?.message ?? error.localizedDescription
+                    // 1.2.43: 百度 /api/list 对不存在的目录返回 errno=-9（iPhone 17 用户报「我的网盘」加载失败 errno=-9）——
+                    // 上次停留的目录被删/改名后一直卡 -9 → 自动回根目录重试
+                    if msg.contains("errno=-9"), path != "/" {
+                        self.currentPath = "/"
+                        Prefs.lastDir = "/"
+                        self.loadDir("/")
+                        self.showToast("目录已不存在，已回到根目录")
+                        return
                     }
+                    self.emptyText = "加载失败：" + msg
+                    self.emptyVisible = true
                 }
             }
         }

@@ -72,7 +72,8 @@ final class MPVController: ObservableObject {
         guard mpv == nil else { return }
         guard let handle = mpv_create() else { return }
         mpv = handle
-        _ = mpv_request_log_messages(handle, "no")
+        // 1.2.43: warn 级日志写 player_diag.log（seek 卡住诊断用；原先 "no" 全关）
+        _ = mpv_request_log_messages(handle, "warn")
 
         let layerPtr = Int64(Int(bitPattern: Unmanaged.passUnretained(displayLayer).toOpaque()))
         var wid = layerPtr
@@ -155,6 +156,16 @@ final class MPVController: ObservableObject {
             if let p = event.data?.assumingMemoryBound(to: mpv_event_end_file.self),
                p.pointee.reason == MPV_END_FILE_REASON_EOF {
                 DispatchQueue.main.async { self.eofCount &+= 1 }
+            } else if let p = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
+                PlayerDiag.log("mpv end_file reason=\(p.pointee.reason.rawValue) err=\(p.pointee.error)")
+            }
+        case MPV_EVENT_LOG_MESSAGE:
+            if let p = event.data?.assumingMemoryBound(to: mpv_event_log_message.self) {
+                let m = p.pointee
+                let lvl = m.level != nil ? String(cString: m.level) : ""
+                let pre = m.prefix != nil ? String(cString: m.prefix) : ""
+                let txt = m.text != nil ? String(cString: m.text) : ""
+                PlayerDiag.log("[mpv \(lvl) \(pre)] " + txt.trimmingCharacters(in: .whitespacesAndNewlines))
             }
         default:
             break

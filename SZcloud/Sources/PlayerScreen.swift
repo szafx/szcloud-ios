@@ -201,6 +201,55 @@ final class PlayerCore: ObservableObject {
 
     // 注：投屏=手机只把一个可独立播放的链接交给电视（DLNA），手机不做暂停/进度/停止联动
     //（用户要求：手机只投屏不控制；退出播放器电视继续播）
+
+    // MARK: - seek 兜底（1.2.43: iPhone17/iOS27 反馈拖/点进度条后一直缓冲卡住）
+
+    private var seekGuardGen = 0
+
+    /// 先走 mpv 原生 seek；4 秒后还在缓冲（或位置没动）→ 重新解析 dlink 从目标时间重载
+    func seekWithRecover(_ t: Double) {
+        PlayerDiag.log("seek -> \(String(format: "%.1f", t))")
+        mpv.seek(to: t)
+        seekGuardGen &+= 1
+        let gen = seekGuardGen
+        let target = t
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self = self, self.seekGuardGen == gen, !self.mpv.paused else { return }
+            let stuck = self.mpv.buffering || abs(self.mpv.position - target) > 8
+            if stuck {
+                PlayerDiag.log("seek recover: buffering=\(self.mpv.buffering) pos=\(String(format: "%.1f", self.mpv.position)) target=\(String(format: "%.1f", target))")
+                self.reloadAt(target)
+            }
+        }
+    }
+
+    func reloadAt(_ t: Double) {
+        if spec.netMode {
+            loadingNet = true
+            let item = spec.playlist[index]
+            DispatchQueue.global().async { [weak self] in
+                do {
+                    let dlink = try BaiduApi.mediaInfo(item)
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        self.loadingNet = false
+                        self.currentDlink = dlink
+                        self.mpv.load(dlink,
+                                      headers: ["Cookie": BaiduApi.cookie, "Referer": "https://pan.baidu.com/"],
+                                      startAt: t, ua: BaiduApi.UA_DL)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        self.loadingNet = false
+                        self.netErr = (error as? IOException)?.message ?? error.localizedDescription
+                    }
+                }
+            }
+        } else {
+            mpv.load(spec.playlist[index], startAt: t)
+        }
+    }
 }
 
 // MARK: - 画中画代理（PlayerCore）
@@ -737,7 +786,7 @@ struct PlayerScreen: View {
                         widgetText = timeStr(dragSeekTarget)
                     }
                     .onEnded { _ in
-                        core.mpv.seek(to: dragSeekTarget)
+                        core.seekWithRecover(dragSeekTarget)
                         seeking = false
                         widget = nil
                         scheduleHide()
@@ -1289,6 +1338,12 @@ struct InfoSheet: View {
                     info("分辨率", core.mpv.videoW > 0 ? "\(core.mpv.videoW)x\(core.mpv.videoH)" : "—")
                     info("帧率", core.mpv.fps > 0 ? String(format: "%.3f", core.mpv.fps) : "—")
                     info("缓存", String(format: "%.1f 秒", core.mpv.cacheSecs))
+                    Text("分享诊断日志")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(Color(hex: 0x06A7FF))
+                        .padding(.top, 4)
+                        .contentShape(Rectangle())
+                        .onTapGesture { PlayerDiag.share() }
                 }
                 .padding(.horizontal, 18)
                 .padding(.bottom, 8)
@@ -1679,6 +1734,24 @@ enum PlayerDiag {
             try? h.close()
         } else {
             try? line.write(to: f, atomically: true, encoding: .utf8)
+        }
+    }
+
+    static var fileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("player_diag.log")
+    }
+
+    /// 1.2.43: 弹系统分享面板把 player_diag.log 导出（诊断 seek 卡住等问题）
+    static func share() {
+        let f = fileURL
+        if !FileManager.default.fileExists(atPath: f.path) {
+            try? "".write(to: f, atomically: true, encoding: .utf8)
+        }
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+           var top = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController {
+            while let p = top.presentedViewController { top = p }
+            let vc = UIActivityViewController(activityItems: [f], applicationActivities: nil)
+            top.present(vc, animated: true)
         }
     }
 }
