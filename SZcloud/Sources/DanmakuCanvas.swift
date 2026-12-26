@@ -43,6 +43,19 @@ enum DanmakuParser {
     }
 }
 
+/// 弹幕文本标签：支持「描边层在下、实心填充在上」双绘制
+/// （对齐安卓 DanmakuPainter.drawText 的 STROKE：先画 strokePaint 再画 fillPaint）
+final class DanmakuLabel: UILabel {
+    var strokeAttr: NSAttributedString?
+
+    override func drawText(in rect: CGRect) {
+        if let s = strokeAttr {
+            s.draw(at: CGPoint(x: rect.minX, y: rect.minY))
+        }
+        super.drawText(in: rect)
+    }
+}
+
 private extension UIColor {
     convenience init(argb: UInt32) {
         self.init(red: CGFloat((argb >> 16) & 0xFF) / 255.0,
@@ -222,17 +235,26 @@ final class DanmakuCanvas: UIView {
         default:
             break
         }
-        var attrs: [NSAttributedString.Key: Any] = [
+        let label = DanmakuLabel()
+        // 1.2.39: 对齐安卓 STROKE 渲染——描边层在下、实心填充在上；描边宽=字号×strokeWidthMultiplier(0.12)；
+        // 亮色字配黑描边 / 暗色字配白描边（安卓 computeShadowColor）。
+        // 旧版用 UIKit 负 strokeWidth -4.0：又细又盖在字面上 → 看起来「不实心」。
+        if c.styleMode == DanmakuConfig.STYLE_STROKE {
+            var rr: CGFloat = 1, gg: CGFloat = 1, bb: CGFloat = 1, aa: CGFloat = 1
+            color.getRed(&rr, green: &gg, blue: &bb, alpha: &aa)
+            let lum = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb
+            let strokeUIColor = lum < 0.5 ? UIColor.white : UIColor.black
+            let pct = CGFloat(c.strokeWidthMultiplier) * 100.0   // NSStrokeWidth 按字号百分比；正数=只描边
+            label.strokeAttr = NSAttributedString(string: item.text, attributes: [
+                .font: font,
+                .strokeColor: strokeUIColor.withAlphaComponent(CGFloat(1.0 - c.transparency)),
+                .strokeWidth: pct,
+            ])
+        }
+        label.attributedText = NSAttributedString(string: item.text, attributes: [
             .font: font,
             .foregroundColor: color.withAlphaComponent(CGFloat(1.0 - c.transparency)),
-        ]
-        if c.styleMode == DanmakuConfig.STYLE_STROKE {
-            attrs[.strokeColor] = UIColor.black.withAlphaComponent(CGFloat(1.0 - c.transparency * 0.5))
-            attrs[.strokeWidth] = -4.0
-        }
-
-        let label = UILabel()
-        label.attributedText = NSAttributedString(string: item.text, attributes: attrs)
+        ])
         if c.styleMode == DanmakuConfig.STYLE_SHADOW || c.styleMode == DanmakuConfig.STYLE_PROJECTION {
             label.layer.shadowColor = UIColor.black.cgColor
             label.layer.shadowOpacity = Float(1.0 - c.shadowTransparency)
