@@ -100,8 +100,10 @@ final class NodeEngine {
         }
 
         // 环境变量（对齐安卓 native-lib.cpp 的 set_mobile_env）
+        // ⚠ iOS 特意不设 DANMU_NATIVE_FETCH（安卓设 1）：iOS nodejs-mobile 的 V8 无 WASM →
+        // Node18 自带 undici fetch 跑不起来；留空 → danmu_api detectNodeFetchDowngrade 自动降级
+        // node-fetch v3（纯 JS）→ 弹幕搜索正常。设 1 时上游 HTTP 全挂 → 永远「没有找到弹幕」。
         setenv("DANMU_BIND_HOST", "127.0.0.1", 1)
-        setenv("DANMU_NATIVE_FETCH", "1", 1)
         setenv("DANMU_MOBILE", "1", 1)
         setenv("DANMU_API_PORT", "9322", 1)
         setenv("DANMU_PROXY_PORT", "5331", 1)

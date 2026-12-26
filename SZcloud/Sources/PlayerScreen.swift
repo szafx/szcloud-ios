@@ -22,6 +22,8 @@ final class PlayerCore: ObservableObject {
     @Published var netErr: String? = nil
     @Published var loadingNet = false
     @Published var speedPreview: Double? = nil   // 长按倍速时的提示
+    @Published var currentDlink: String? = nil   // 在线播放的直链（投屏代理用）
+    @Published var pipActive = false             // 画中画是否激活（按钮图标切换）
 
     init(spec: AppModel.PlayerSpec) {
         self.spec = spec
@@ -57,6 +59,7 @@ final class PlayerCore: ObservableObject {
         guard i >= 0, i < spec.playlist.count else { return }
         index = i
         netErr = nil
+        currentDlink = nil
         if spec.netMode {
             loadingNet = true
             let item = spec.playlist[i]
@@ -66,6 +69,7 @@ final class PlayerCore: ObservableObject {
                     DispatchQueue.main.async {
                         guard let self = self else { return }
                         self.loadingNet = false
+                        self.currentDlink = dlink
                         self.mpv.load(dlink,
                                       headers: ["Cookie": BaiduApi.cookie, "Referer": "https://pan.baidu.com/"],
                                       startAt: 0, ua: BaiduApi.UA_DL)
@@ -142,15 +146,60 @@ final class PlayerCore: ObservableObject {
             }
         }
     }
+
+    // MARK: - 投屏（DLNA）
+
+    func startCast(_ d: CastManager.Device) {
+        let src: CastManager.Source
+        if spec.netMode {
+            guard let dl = currentDlink else {
+                AppModel.shared.showToast("还没拿到播放地址，稍等一下再试")
+                return
+            }
+            src = .http(dl, ["Cookie": BaiduApi.cookie, "Referer": "https://pan.baidu.com/", "User-Agent": BaiduApi.UA_DL])
+        } else {
+            src = .file(currentAddress)
+        }
+        AppModel.shared.showToast("正在投屏到 \(d.name)…")
+        CastManager.shared.cast(to: d, source: src, title: currentTitle) { [weak self] ok, msg in
+            if ok { self?.mpv.setPaused(true) }
+            AppModel.shared.showToast(msg)
+        }
+    }
+
+    func stopCast() {
+        CastManager.shared.stopCast()
+        AppModel.shared.showToast("已停止投屏")
+    }
+
+    // MARK: - 画中画
+
+    func togglePiP() {
+        guard let p = pip else {
+            AppModel.shared.showToast("画中画不可用")
+            return
+        }
+        if p.isPictureInPictureActive {
+            p.stopPictureInPicture()
+        } else if p.isPictureInPicturePossible {
+            p.startPictureInPicture()
+        } else {
+            AppModel.shared.showToast("画中画暂不可用（视频加载中或系统不支持）")
+        }
+    }
 }
 
 // MARK: - 画中画代理（PlayerCore）
 
 extension PlayerCore: PiPControllerDelegate {
     func pipController(_ controller: PiPController, willStartPictureInPicture: Bool) {}
-    func pipController(_ controller: PiPController, didStartPictureInPicture: Bool) {}
+    func pipController(_ controller: PiPController, didStartPictureInPicture: Bool) {
+        DispatchQueue.main.async { self.pipActive = true }
+    }
     func pipController(_ controller: PiPController, willStopPictureInPicture: Bool) {}
-    func pipController(_ controller: PiPController, didStopPictureInPicture: Bool) {}
+    func pipController(_ controller: PiPController, didStopPictureInPicture: Bool) {
+        DispatchQueue.main.async { self.pipActive = false }
+    }
     func pipController(_ controller: PiPController, restoreUserInterfaceForPictureInPictureStop completionHandler: @escaping (Bool) -> Void) {
         completionHandler(true)
     }
@@ -183,6 +232,7 @@ enum PlayerSheet: Identifiable {
     case setting
     case danmakuSearch
     case danmakuQuick
+    case cast
 
     var id: String {
         switch self {
@@ -192,6 +242,7 @@ enum PlayerSheet: Identifiable {
         case .setting: return "setting"
         case .danmakuSearch: return "danmakuSearch"
         case .danmakuQuick: return "danmakuQuick"
+        case .cast: return "cast"
         }
     }
 }
@@ -216,7 +267,6 @@ struct PlayerScreen: View {
     @State private var sheet: PlayerSheet? = nil
     @State private var widget: PlayerWidget? = nil
     @State private var widgetText = ""
-    @State private var isLandscape = true
 
     // 手势中间状态
     @State private var dragStartPos = 0.0
@@ -249,11 +299,18 @@ struct PlayerScreen: View {
                         .gesture(dragGesture(geo.size))
                         .onTapGesture(count: 2) { core.mpv.togglePause() }
                         .onTapGesture(count: 1) { toggleControls() }
-                        .onLongPressGesture(minimumDuration: 0.4, maximumDistance: 40, perform: {
-                            startHoldSpeed()
-                        }, onPressingChanged: { pressing in
-                            if !pressing { endHoldSpeed() }
-                        })
+                        // 长按 3 倍速：旧 onLongPressGesture(perform:+onPressingChanged:) 在 iOS16/18 上
+                        // 识别瞬间先回调 onPressingChanged(false) 再 perform → 松手后锁死 3 倍速。
+                        // 改 LongPressGesture.sequenced(before: DragGesture)：按住 0.4s 进入 .second 开始
+                        // 3 倍速，松手 onEnded 恢复。
+                        .simultaneousGesture(
+                            LongPressGesture(minimumDuration: 0.4, maximumDistance: 40)
+                                .sequenced(before: DragGesture(minimumDistance: 0))
+                                .onChanged { v in
+                                    if case .second(true, _) = v { startHoldSpeed() }
+                                }
+                                .onEnded { _ in endHoldSpeed() }
+                        )
                 }
 
                 // 加载 / 缓冲 / 错误
@@ -342,7 +399,7 @@ struct PlayerScreen: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .onAppear {
-            forceOrientation(.landscapeRight)
+            forceOrientation(.landscape)
             core.start()
             NowPlaying.shared.onPlay = { [weak core] in core?.mpv.setPaused(false) }
             NowPlaying.shared.onPause = { [weak core] in core?.mpv.setPaused(true) }
@@ -352,6 +409,7 @@ struct PlayerScreen: View {
             scheduleHide()
         }
         .onDisappear {
+            if CastManager.shared.castingName != nil { CastManager.shared.stopCast() }
             core.pip?.setAutoStartEnabled(false)
             core.pip?.stopPictureInPicture()
             NowPlaying.shared.stop()
@@ -463,7 +521,8 @@ struct PlayerScreen: View {
                         .padding(.leading, 10)
                     Spacer(minLength: 8)
                     playerIconButton("ic_control_info") { openSheet(.info) }
-                    playerIconButton("ic_control_keep_on") { }
+                    playerIconButton("ic_control_cast") { openSheet(.cast) }
+                    pipButton()
                     playerIconButton("ic_control_setting") { openSheet(.setting) }
                 }
                 .padding(.leading, 10)
@@ -505,7 +564,7 @@ struct PlayerScreen: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 4) {
                                 actionText(String(format: "%.1fx", core.mpv.speed)) { openSheet(.speed) }
-                                actionText("缩放") { openSheet(.track(2)) }
+                                actionText("轨道") { openSheet(.track(2)) }
                                 actionText("弹幕") { openSheet(.danmakuSearch) }
                                 actionText("循环", active: core.repeatOne) {
                                     core.setRepeat(!core.repeatOne)
@@ -576,6 +635,18 @@ struct PlayerScreen: View {
             .onTapGesture {
                 scheduleHide()
                 action()
+            }
+    }
+
+    private func pipButton() -> some View {
+        Image(systemName: core.pipActive ? "pip.exit" : "pip.enter")
+            .font(.system(size: 19, weight: .medium))
+            .foregroundColor(.white)
+            .frame(width: 40, height: 40)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                scheduleHide()
+                core.togglePiP()
             }
     }
 
@@ -651,7 +722,7 @@ struct PlayerScreen: View {
                             dragStartBright = Double(UIScreen.main.brightness)
                             widget = .bright
                         } else if x > size.width * 2 / 3 {
-                            dragStartVol = 100
+                            dragStartVol = Double(core.mpv.volume)
                             widget = .volume
                         } else {
                             widget = .episode
@@ -723,25 +794,54 @@ struct PlayerScreen: View {
 
     // MARK: - 旋转
 
+    private func currentOrientation() -> UIInterfaceOrientation {
+        for sc in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            let o = sc.effectiveGeometry.interfaceOrientation
+            if o != .unknown { return o }
+        }
+        return .portrait
+    }
+
     private func rotateToggle() {
-        isLandscape.toggle()
-        forceOrientation(isLandscape ? .landscapeRight : .portrait)
+        let cur = currentOrientation()
+        let land = (cur == .landscapeLeft || cur == .landscapeRight)
+        // 横屏用双侧 .landscape：LiveContainer 里单侧 landscapeRight 容易被掰回
+        forceOrientation(land ? .portrait : .landscape)
         scheduleHide()
     }
 
     private func forceOrientation(_ mask: UIInterfaceOrientationMask) {
         AppDelegate.orientationMask = mask
-        // iOS 16：改完 supported 之后必须通知 UIKit 重新询问，再 requestGeometryUpdate，否则用旧缓存拒绝
-        for sc in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
-            for w in sc.windows {
-                var vc: UIViewController? = w.rootViewController
-                while let v = vc {
-                    v.setNeedsUpdateOfSupportedInterfaceOrientations()
-                    vc = v.presentedViewController
+        let scenes = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+        if scenes.isEmpty { legacyForceOrientation(mask); return }
+        for sc in scenes {
+            notifyOrientationNeedsUpdate(sc)
+            // iOS 16.1+：requestGeometryUpdate 之后还要再 setNeedsUpdateOfSupportedInterfaceOrientations 一次（先后各来一次）
+            sc.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { err in
+                if let err = err {
+                    PlayerDiag.log("geom err(\(mask.rawValue)): \(err.localizedDescription)")
+                    legacyForceOrientation(mask)
                 }
             }
-            sc.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+            notifyOrientationNeedsUpdate(sc)
         }
+    }
+
+    private func notifyOrientationNeedsUpdate(_ sc: UIWindowScene) {
+        for w in sc.windows {
+            var vc: UIViewController? = w.rootViewController
+            while let v = vc {
+                v.setNeedsUpdateOfSupportedInterfaceOrientations()
+                vc = v.presentedViewController
+            }
+        }
+    }
+
+    /// LiveContainer 等容器环境 requestGeometryUpdate 不生效时的老式兜底（UIDevice 方向 hack）
+    private func legacyForceOrientation(_ mask: UIInterfaceOrientationMask) {
+        let want: UIInterfaceOrientation = (mask == .portrait) ? .portrait : .landscapeRight
+        UIDevice.current.setValue(want.rawValue, forKey: "orientation")
+        UIViewController.attemptRotationToDeviceOrientation()
     }
 
     // MARK: - 弹层
@@ -764,6 +864,7 @@ struct PlayerScreen: View {
                 case .setting: PlayerSettingSheet(core: core, openQuick: { sheet = .danmakuQuick })
                 case .danmakuSearch: DanmakuSearchSheet(core: core, openQuick: { sheet = .danmakuQuick })
                 case .danmakuQuick: DanmakuQuickSheet()
+                case .cast: CastSheet(core: core)
                 }
             }
             .frame(maxWidth: 420)
@@ -1326,6 +1427,126 @@ struct DanmakuQuickSheet: View {
             Slider(value: binding, in: range)
                 .tint(Color(hex: 0x06A7FF))
                 .onChange(of: binding.wrappedValue) { v in onSet(v) }
+        }
+    }
+}
+
+// MARK: - 投屏弹层（DLNA）
+
+struct CastSheet: View {
+    @ObservedObject var core: PlayerCore
+    @ObservedObject var cast = CastManager.shared
+
+    var body: some View {
+        DarkSheet(title: "投屏", onClose: { close() }) {
+            VStack(alignment: .leading, spacing: 0) {
+                if let name = cast.castingName {
+                    HStack {
+                        Icon(name: "ic_control_cast", size: 16, tint: Color(hex: 0x06A7FF))
+                        Text("正在投屏到 \(name)")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(Color(hex: 0x06A7FF))
+                            .lineLimit(1)
+                        Spacer()
+                        Text("停止")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .frame(height: 30)
+                            .background(Color.white.opacity(0.12))
+                            .cornerRadius(15)
+                            .contentShape(Rectangle())
+                            .onTapGesture { core.stopCast(); close() }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 6)
+                }
+                HStack {
+                    Text("选择电视（需和手机同一 Wi-Fi）")
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.6))
+                    Spacer()
+                    Text(cast.discovering ? "搜索中…" : "重新搜索")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(Color(hex: 0x06A7FF))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if !cast.discovering { cast.discover() }
+                        }
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 6)
+                if cast.discovering {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(.white)
+                        Text("正在搜索局域网内的电视…")
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.7))
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                } else if cast.devices.isEmpty {
+                    Text("未发现可投屏设备。\n请确认手机和电视在同一 Wi-Fi，电视已开机且支持 DLNA/多屏互动。")
+                        .font(.system(size: 12))
+                        .foregroundColor(.orange.opacity(0.9))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
+                }
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(cast.devices) { d in
+                            HStack(spacing: 8) {
+                                Image(systemName: "tv")
+                                    .font(.system(size: 15))
+                                    .foregroundColor(Color(hex: 0x06A7FF))
+                                Text(d.name)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+                                Spacer()
+                                if cast.castingName == d.name {
+                                    Text("投屏中").font(.system(size: 11)).foregroundColor(Color(hex: 0x06A7FF))
+                                }
+                            }
+                            .frame(height: 42)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                core.startCast(d)
+                                close()
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                }
+                .frame(maxHeight: 220)
+            }
+            .padding(.bottom, 6)
+        }
+        .onAppear {
+            if cast.devices.isEmpty && !cast.discovering { cast.discover() }
+        }
+    }
+
+    private func close() {
+        NotificationCenter.default.post(name: .playerCloseSheet, object: nil)
+    }
+}
+
+// MARK: - 播放器诊断日志（Documents/player_diag.log）
+
+enum PlayerDiag {
+    static func log(_ s: String) {
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let f = d.appendingPathComponent("player_diag.log")
+        let line = "\(Int(Date().timeIntervalSince1970)) \(s)\n"
+        if let h = try? FileHandle(forWritingTo: f) {
+            h.seekToEndOfFile()
+            h.write(line.data(using: .utf8) ?? Data())
+            try? h.close()
+        } else {
+            try? line.write(to: f, atomically: true, encoding: .utf8)
         }
     }
 }

@@ -35,6 +35,7 @@ final class MPVController: ObservableObject {
     @Published var duration: Double = 0
     @Published var paused: Bool = true
     @Published var speed: Double = 1.0
+    @Published var volume: Int = 100
     @Published var cacheSecs: Double = 0
     @Published var buffering: Bool = false
     @Published var fileLoaded = false
@@ -103,6 +104,7 @@ final class MPVController: ObservableObject {
             ("demuxer-cache-duration", MPV_FORMAT_DOUBLE),
             ("paused-for-cache", MPV_FORMAT_FLAG),
             ("speed", MPV_FORMAT_DOUBLE),
+            ("volume", MPV_FORMAT_DOUBLE),
             ("track-list/count", MPV_FORMAT_INT64),
             ("video-params/w", MPV_FORMAT_INT64),
             ("video-params/h", MPV_FORMAT_INT64),
@@ -186,6 +188,9 @@ final class MPVController: ObservableObject {
         case "speed":
             var v = 0.0
             if getDouble(handle, name, &v) { DispatchQueue.main.async { self.speed = v } }
+        case "volume":
+            var v = 0.0
+            if getDouble(handle, name, &v) { DispatchQueue.main.async { self.volume = Int(v) } }
         case "track-list/count":
             refreshTracks()
         case "video-params/w":
