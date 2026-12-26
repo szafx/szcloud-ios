@@ -95,7 +95,7 @@ final class DanmakuCanvas: UIView {
 
     private var active: [ActiveItem] = []
     private var nextIndex = 0
-    private var lastProcessed = -1.0
+    private var lastRaw: Double = -1
     private var link: CADisplayLink?
     private var rowBusyUntil: [Double] = []
     private var smoothT: Double = 0
@@ -138,7 +138,7 @@ final class DanmakuCanvas: UIView {
         for a in active { a.label.removeFromSuperview() }
         active.removeAll()
         nextIndex = 0
-        lastProcessed = -1
+        lastRaw = -1
         rowBusyUntil.removeAll()
         staticRowsBusy.removeAll()
     }
@@ -151,25 +151,29 @@ final class DanmakuCanvas: UIView {
         let dt = lastWall == 0 ? 0 : min(0.1, now - lastWall)
         lastWall = now
         let raw = ct() + Double(timeOffsetMs) / 1000.0
-        // mpv.position 只有 0.25s 粒度（MPVController 节流）→ 帧间用墙钟插值，否则弹幕 4fps 一卡一卡
-        // 暂停时 isPlaying()==false → smoothT 贴 raw（冻结）；播放时按 dt 推进并回贴 raw
+
+        // 1.2.40: seek 检测只看 raw（mpv.position）自身的跳变。
+        // 旧版拿插值后的 t 判「回退 0.2s」：暂停时 smoothT 回贴 raw（position 有 0.25s 滞后）就误判成 seek
+        // → 全部弹幕被清空（用户 1.2.39 反馈：双击暂停弹幕消失 / 播放中突然整屏清零重滚）。
+        if lastRaw >= 0 {
+            let jump = raw - lastRaw
+            if jump > 1.5 || jump < -0.5 {
+                resetAll()
+                nextIndex = lowerBound(raw)
+                smoothT = raw
+            }
+        }
+        lastRaw = raw
+
+        // 平滑时钟：播放时按帧推进（mpv.position 只有 0.25s 粒度，直接用会 4fps 跳）；
+        // 暂停/缓冲时冻结（isPlaying=false 时什么都不做 → 冻结在原地，不回贴不跳变）。
         let playing = isPlaying?() ?? true
-        if abs(raw - smoothT) > 0.4 {
-            smoothT = raw                     // 起播 / seek 跳变 → 直接贴
-        } else if playing {
+        if playing {
             smoothT += dt
-            if abs(smoothT - raw) > 0.35 { smoothT = raw }
-        } else {
-            smoothT = raw
+            let diff = raw - smoothT
+            if diff > 0.4 || diff < -0.5 { smoothT = raw }   // 漂移过大才回贴
         }
         let t = smoothT
-
-        // seek 检测：时间大幅跳变 → 重置重扫
-        if abs(t - lastProcessed) > 1.5 || t < lastProcessed - 0.2 {
-            resetAll()
-            nextIndex = lowerBound(t)
-        }
-        lastProcessed = t
 
         // 按时间投放（暂停时 t 不动 → 不会继续投）
         while nextIndex < items.count && items[nextIndex].time <= t {

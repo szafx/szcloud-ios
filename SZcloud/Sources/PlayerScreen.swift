@@ -57,7 +57,10 @@ final class PlayerCore: ObservableObject {
         pip = p
         p.setAutoStartEnabled(true)
         canvas.currentTime = { [weak self] in self?.mpv.position ?? 0 }
-        canvas.isPlaying = { [weak self] in !(self?.mpv.paused ?? true) }
+        canvas.isPlaying = { [weak self] in
+            guard let self = self else { return false }
+            return !self.mpv.paused && !self.mpv.buffering
+        }
         canvas.enabled = showDanmaku
         canvas.timeOffsetMs = DanmakuSettings.timeOffsetMs
         play(index)
