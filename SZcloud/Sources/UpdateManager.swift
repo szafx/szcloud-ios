@@ -54,7 +54,10 @@ enum UpdateManager {
     }
 
     /// 检查更新：拉 szcloud-hub 的 iOS manifest（/ota/ios/manifest，KV ota:ios:manifest）。
-    /// 有新版本 → 弹窗 →「立即更新」跳转浏览器下载 IPA（Gitee 存档直链），下载完用 TrollStore 安装。
+    /// 有新版本 → 弹窗：
+    ///   「应用内下载」= App 自己下 IPA 到 Documents（.ipa 文件名不变）→ 弹分享面板选 LC/TrollStore/文件
+    ///   （1.2.42：iOS 27 的 Safari 会给下载的 .ipa 自动追加 .zip，应用内下载绕开它）
+    ///   「浏览器下载」= 老路径跳 Safari（iOS 16/18 正常）
     static func checkUpdate(showUpToDate: Bool) {
         DispatchQueue.global().async {
             let j = jsonGet(HUB_BASE + "/ota/ios/manifest")
@@ -63,18 +66,110 @@ enum UpdateManager {
             let desc = (j?["desc"] as? String) ?? ""
             let ipa = j?["ipa"] as? [String: Any]
             let urlStr = (ipa?["url"] as? String) ?? ""
+            let fileName = (ipa?["name"] as? String) ?? "szcloud-ios-\(name).ipa"
             DispatchQueue.main.async {
                 if code > APP_VERSION_CODE {
                     AppModel.shared.alert = AlertKind(
                         title: "发现新版本 v\(name)",
-                        message: (desc.isEmpty ? "" : desc + "\n\n") + "点击「立即更新」用浏览器下载新 IPA，下载完在 TrollStore 中点开安装。",
-                        confirm: "立即更新", cancel: "取消", onConfirm: {
+                        message: (desc.isEmpty ? "" : desc + "\n\n")
+                            + "「应用内下载」：App 自己下载 IPA（保持 .ipa 文件名）→ 弹分享面板选 LiveContainer / TrollStore / 存储到文件。\n「浏览器下载」：跳 Safari（iOS 27 上 Safari 可能把 .ipa 存成 .zip）。",
+                        confirm: "应用内下载", cancel: "取消", onConfirm: {
+                            UpdateManager.inAppDownload(urlStr: urlStr, fileName: fileName)
+                        },
+                        extra: "浏览器下载", onExtra: {
                             if let u = URL(string: urlStr) { UIApplication.shared.open(u) }
                         })
                 } else if showUpToDate {
                     AppModel.shared.showToast("当前已是最新版本 v\(APP_VERSION_NAME)")
                 }
             }
+        }
+    }
+
+    // MARK: - 1.2.42: 应用内下载 IPA（绕开 iOS 27 Safari 给 .ipa 追加 .zip）
+
+    static var dlTask: URLSessionDownloadTask? = nil
+    static var dlSession: URLSession? = nil
+
+    static func inAppDownload(urlStr: String, fileName: String) {
+        guard let url = URL(string: urlStr) else { return }
+        if dlTask != nil {
+            AppModel.shared.showToast("已有更新在下载中…")
+            return
+        }
+        AppModel.shared.showToast("开始下载 \(fileName)…")
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 60
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let sess = URLSession(configuration: cfg, delegate: DLDelegate.shared, delegateQueue: nil)
+        dlSession = sess
+        DLDelegate.shared.begin(fileName: fileName)
+        let t = sess.downloadTask(with: url)
+        dlTask = t
+        t.resume()
+    }
+}
+
+/// 应用内下载 IPA 的 delegate：进度 toast（节流）+ 下完移到 Documents + 弹系统分享面板
+final class DLDelegate: NSObject, URLSessionDownloadDelegate {
+    static let shared = DLDelegate()
+    private var fileName = ""
+    private var lastToast: CFTimeInterval = 0
+
+    func begin(fileName: String) {
+        self.fileName = fileName
+        lastToast = 0
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastToast > 0.8, totalBytesExpectedToWrite > 0 else { return }
+        lastToast = now
+        let pct = Int(totalBytesWritten * 100 / totalBytesExpectedToWrite)
+        AppModel.shared.showToast("下载更新 \(pct)%（\(totalBytesWritten / 1048576)/\(totalBytesExpectedToWrite / 1048576) MB）")
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dst = docs.appendingPathComponent(fileName)
+        try? fm.removeItem(at: dst)
+        do {
+            try fm.moveItem(at: location, to: dst)
+            DispatchQueue.main.async {
+                UpdateManager.dlTask = nil
+                UpdateManager.dlSession?.finishTasksAndInvalidate()
+                UpdateManager.dlSession = nil
+                AppModel.shared.showToast("已下载 \(self.fileName)，请选择打开方式")
+                self.shareFile(dst)
+            }
+        } catch {
+            DispatchQueue.main.async {
+                UpdateManager.dlTask = nil
+                UpdateManager.dlSession?.finishTasksAndInvalidate()
+                UpdateManager.dlSession = nil
+                AppModel.shared.showToast("保存失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let e = error else { return }
+        DispatchQueue.main.async {
+            UpdateManager.dlTask = nil
+            UpdateManager.dlSession?.finishTasksAndInvalidate()
+            UpdateManager.dlSession = nil
+            AppModel.shared.showToast("下载失败：\(e.localizedDescription)")
+        }
+    }
+
+    private func shareFile(_ url: URL) {
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+           var top = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController {
+            while let p = top.presentedViewController { top = p }
+            let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+            top.present(vc, animated: true)
         }
     }
 }
