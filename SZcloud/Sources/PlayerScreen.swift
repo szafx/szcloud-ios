@@ -28,7 +28,14 @@ final class PlayerCore: ObservableObject {
     init(spec: AppModel.PlayerSpec) {
         self.spec = spec
         self.index = spec.index
+        // mpv 是嵌套 ObservableObject，PlayerScreen 不会自动订阅它：
+        // 不转发 objectWillChange 的话进度条/暂停图标只在 controlsVisible 切换重绘时才刷新（1.2.36 用户反馈）
+        mpv.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }.store(in: &bag)
     }
+
+    private var bag = Set<AnyCancellable>()
 
     var currentTitle: String {
         if index >= 0 && index < spec.playlist.count {
@@ -187,6 +194,9 @@ final class PlayerCore: ObservableObject {
             AppModel.shared.showToast("画中画暂不可用（视频加载中或系统不支持）")
         }
     }
+
+    // 注：投屏=手机只把一个可独立播放的链接交给电视（DLNA），手机不做暂停/进度/停止联动
+    //（用户要求：手机只投屏不控制；退出播放器电视继续播）
 }
 
 // MARK: - 画中画代理（PlayerCore）
@@ -276,6 +286,7 @@ struct PlayerScreen: View {
     @State private var holdingSpeed = false
     @State private var savedSpeed = 1.0
     @State private var subFilePicker = false
+    @State private var fakeLandscape = false
 
     init(spec: AppModel.PlayerSpec) {
         self.spec = spec
@@ -284,6 +295,9 @@ struct PlayerScreen: View {
 
     var body: some View {
         GeometryReader { geo in
+            // 1.2.37: LC 等容器里系统横屏请求无效 → UI 自转兜底（fakeLandscape：把横屏内容旋转 90° 画进竖屏）
+            let rotated = fakeLandscape
+            let size = rotated ? CGSize(width: geo.size.height, height: geo.size.width) : geo.size
             ZStack {
                 Color.black.ignoresSafeArea()
                 MPVVideoView(controller: core.mpv)
@@ -292,11 +306,17 @@ struct PlayerScreen: View {
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
 
+                // 系统音量桥（隐藏的 MPVolumeView，手势改系统音量用）
+                SystemVolumeBridge()
+                    .frame(width: 1, height: 1)
+                    .opacity(0.02)
+                    .allowsHitTesting(false)
+
                 // 手势层（覆盖全屏，在控制条之下）
                 if !locked {
                     Color.clear
                         .contentShape(Rectangle())
-                        .gesture(dragGesture(geo.size))
+                        .gesture(dragGesture(size))
                         .onTapGesture(count: 2) { core.mpv.togglePause() }
                         .onTapGesture(count: 1) { toggleControls() }
                         // 长按 3 倍速：旧 onLongPressGesture(perform:+onPressingChanged:) 在 iOS16/18 上
@@ -345,7 +365,7 @@ struct PlayerScreen: View {
 
                 // 控制条
                 if controlsVisible && !locked {
-                    controlsLayer(geo.size)
+                    controlsLayer(size)
                         .transition(.opacity)
                 }
 
@@ -392,9 +412,12 @@ struct PlayerScreen: View {
 
                 // 弹层
                 if let s = sheet {
-                    playerSheet(s, geo.size)
+                    playerSheet(s, size)
                 }
             }
+            .frame(width: size.width, height: size.height)
+            .rotationEffect(.degrees(rotated ? 90 : 0))
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
@@ -407,16 +430,29 @@ struct PlayerScreen: View {
             NowPlaying.shared.onSeek = { [weak core] t in core?.mpv.seek(to: t) }
             NowPlaying.shared.start()
             scheduleHide()
+            // LC 等容器环境 requestGeometryUpdate 不生效（默认竖屏）→ 0.35s 后还竖着就 UI 自转（假横屏）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                if !fakeLandscape && currentOrientation() == .portrait {
+                    fakeLandscape = true
+                    PlayerDiag.log("onAppear: system stayed portrait → fakeLandscape")
+                }
+            }
         }
         .onDisappear {
-            if CastManager.shared.castingName != nil { CastManager.shared.stopCast() }
+            // 投屏不随播放器退出而停（手机只投屏不控制，电视自己播）；要停就在投屏弹层点「停止投屏」
             core.pip?.setAutoStartEnabled(false)
             core.pip?.stopPictureInPicture()
             NowPlaying.shared.stop()
             core.mpv.stop()
             forceOrientation(.portrait)
+            fakeLandscape = false
         }
         .onReceive(core.mpv.$position) { pos in
+            // 用户物理横过来（系统已真横屏）→ 撤掉假横屏自转
+            if fakeLandscape {
+                let o = currentOrientation()
+                if o == .landscapeLeft || o == .landscapeRight { fakeLandscape = false }
+            }
             core.pip?.setCurrentTimeFromSeconds(pos, duration: core.mpv.duration)
             NowPlaying.shared.update(title: core.currentTitle, position: pos,
                                      duration: core.mpv.duration, rate: core.mpv.paused ? 0 : 1)
@@ -719,10 +755,10 @@ struct PlayerScreen: View {
                     } else {
                         let x = v.startLocation.x
                         if x < size.width / 3 {
-                            dragStartBright = Double(UIScreen.main.brightness)
+                            dragStartBright = Double(currentBrightness())
                             widget = .bright
                         } else if x > size.width * 2 / 3 {
-                            dragStartVol = Double(core.mpv.volume)
+                            dragStartVol = Double(SystemVolume.shared.current) * 100
                             widget = .volume
                         } else {
                             widget = .episode
@@ -736,12 +772,14 @@ struct PlayerScreen: View {
                     dragSeekTarget = target
                     widgetText = timeStr(target)
                 case .bright:
-                    let b = min(max(0, dragStartBright + Double(-dy / max(1, size.height)) * 1.5), 1.0)
-                    UIScreen.main.brightness = CGFloat(b)
+                    // 1.2.37: 灵敏度 1.5→0.8（整屏高度划完 ≈ 80%），并走 windowScene.screen（LC 兼容）
+                    let b = min(max(0, dragStartBright + Double(-dy / max(1, size.height)) * 0.8), 1.0)
+                    setSystemBrightness(CGFloat(b))
                     widgetText = "亮度 \(Int(b * 100))%"
                 case .volume:
-                    let vol = min(max(0, dragStartVol + Double(-dy / max(1, size.height)) * 100), 100)
-                    core.mpv.setVolume(Int(vol))
+                    // 1.2.37: 灵敏度 100→70，改的是系统音量（MPVolumeView），不是 mpv 内部音量
+                    let vol = min(max(0, dragStartVol + Double(-dy / max(1, size.height)) * 70), 100)
+                    SystemVolume.shared.set(Float(vol / 100.0))
                     widgetText = "音量 \(Int(vol))%"
                 case .episode:
                     widgetText = dy < 0 ? "下一个 ⏭" : "上一个 ⏮"
@@ -803,10 +841,32 @@ struct PlayerScreen: View {
     }
 
     private func rotateToggle() {
+        if fakeLandscape {
+            // 假横屏（LC）→ 回竖屏
+            fakeLandscape = false
+            forceOrientation(.portrait)
+            scheduleHide()
+            return
+        }
         let cur = currentOrientation()
         let land = (cur == .landscapeLeft || cur == .landscapeRight)
+        if land {
+            forceOrientation(.portrait)
+            scheduleHide()
+            return
+        }
         // 横屏用双侧 .landscape：LiveContainer 里单侧 landscapeRight 容易被掰回
-        forceOrientation(land ? .portrait : .landscape)
+        forceOrientation(.landscape)
+        // 系统没转过去（LC 里 requestGeometryUpdate 无效且无报错）→ 0.35s 后 UI 自转兜底
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            if !fakeLandscape {
+                let o = currentOrientation()
+                if o == .portrait {
+                    fakeLandscape = true
+                    PlayerDiag.log("rotate: system stayed portrait → fakeLandscape")
+                }
+            }
+        }
         scheduleHide()
     }
 
@@ -841,6 +901,22 @@ struct PlayerScreen: View {
         let want: UIInterfaceOrientation = (mask == .portrait) ? .portrait : .landscapeRight
         UIDevice.current.setValue(want.rawValue, forKey: "orientation")
         UIViewController.attemptRotationToDeviceOrientation()
+    }
+
+    // MARK: - 系统亮度（LC 兼容：走 windowScene.screen，UIScreen.main 兜底）
+
+    private func currentBrightness() -> CGFloat {
+        for sc in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            return sc.screen.brightness
+        }
+        return UIScreen.main.brightness
+    }
+
+    private func setSystemBrightness(_ b: CGFloat) {
+        for sc in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            sc.screen.brightness = b
+        }
+        UIScreen.main.brightness = b
     }
 
     // MARK: - 弹层
@@ -1343,6 +1419,9 @@ struct DanmakuQuickSheet: View {
     @State private var showScroll = DanmakuSettings.showScroll
     @State private var showTop = DanmakuSettings.showTop
     @State private var showBottom = DanmakuSettings.showBottom
+    @State private var maxOn: Double = Double(DanmakuSettings.maxOnScreen)
+    @State private var scrollLines: Double = Double(DanmakuSettings.maxScrollLines)
+    @State private var lineGap: Double = Double(DanmakuSettings.lineSpacing)
 
     var body: some View {
         DarkSheet(title: "弹幕设置", onClose: {
@@ -1365,6 +1444,16 @@ struct DanmakuQuickSheet: View {
                     sliderRow("显示区域", String(format: "%.0f%%", area * 100), $area, 0.1...1.0) { v in
                         DanmakuSettings.putScrollAreaRatio(Float(v))
                     }
+                    // 密度（1.2.37 新增：用户反馈弹幕太密叠一起 + 设置缺密度项；画布现在没空行会丢弹幕不再叠）
+                    sliderRow("同屏上限", "\(Int(maxOn)) 条", $maxOn, 10...300) { v in
+                        DanmakuSettings.putMaxOnScreen(Int(v))
+                    }
+                    sliderRow("滚动行数", scrollLines < 0.5 ? "自动" : "\(Int(scrollLines)) 行", $scrollLines, 0...20) { v in
+                        DanmakuSettings.putMaxScrollLines(Int(v))
+                    }
+                    sliderRow("行距", String(format: "%.1f", lineGap), $lineGap, 1.0...2.0) { v in
+                        DanmakuSettings.putLineSpacing(Float(v))
+                    }
                     toggleRow("滚动弹幕", $showScroll) { v in DanmakuSettings.putShowScroll(v) }
                     toggleRow("顶部固定", $showTop) { v in DanmakuSettings.putShowTop(v) }
                     toggleRow("底部固定", $showBottom) { v in DanmakuSettings.putShowBottom(v) }
@@ -1383,6 +1472,9 @@ struct DanmakuQuickSheet: View {
                                 alpha = Double(1.0 - DanmakuSettings.transparency)
                                 durationSec = Double(DanmakuSettings.durationMs) / 1000.0
                                 area = Double(DanmakuSettings.scrollAreaRatio)
+                                maxOn = Double(DanmakuSettings.maxOnScreen)
+                                scrollLines = Double(DanmakuSettings.maxScrollLines)
+                                lineGap = Double(DanmakuSettings.lineSpacing)
                                 showScroll = DanmakuSettings.showScroll
                                 showTop = DanmakuSettings.showTop
                                 showBottom = DanmakuSettings.showBottom
@@ -1435,6 +1527,7 @@ struct DanmakuQuickSheet: View {
 struct CastSheet: View {
     @ObservedObject var core: PlayerCore
     @ObservedObject var cast = CastManager.shared
+    @State private var manualIP = ""
 
     var body: some View {
         DarkSheet(title: "投屏", onClose: { close() }) {
@@ -1475,6 +1568,30 @@ struct CastSheet: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.bottom, 6)
+                // 手动添加（1.2.37：SSDP 组播搜不到时用；电视 IP 可在路由器/电视网络设置里看）
+                HStack(spacing: 8) {
+                    TextField("电视 IP（如 192.168.0.120）", text: $manualIP)
+                        .font(.system(size: 13))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 34)
+                        .background(Color.white.opacity(0.1))
+                        .cornerRadius(8)
+                        .autocorrectionDisabled(true)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.numbersAndPunctuation)
+                    Text("添加")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+                        .background(Color(hex: 0x06A7FF))
+                        .cornerRadius(8)
+                        .contentShape(Rectangle())
+                        .onTapGesture { cast.addManual(manualIP) }
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 6)
                 if cast.discovering {
                     HStack(spacing: 8) {
                         ProgressView().tint(.white)
@@ -1485,7 +1602,7 @@ struct CastSheet: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
                 } else if cast.devices.isEmpty {
-                    Text("未发现可投屏设备。\n请确认手机和电视在同一 Wi-Fi，电视已开机且支持 DLNA/多屏互动。")
+                    Text("未发现可投屏设备。\n请确认手机和电视在同一 Wi-Fi；搜不到可直接在上方输入电视 IP 手动添加。\n（若输入 IP 也失败：设置→隐私与安全性→本地网络 里给本 App 开权限）")
                         .font(.system(size: 12))
                         .foregroundColor(.orange.opacity(0.9))
                         .multilineTextAlignment(.center)

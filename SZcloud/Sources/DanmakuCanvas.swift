@@ -9,7 +9,9 @@ struct DanmakuItem {
     let text: String
 }
 
-/// 解析弹幕 XML（dandanplay 格式：<d p="time,mode,color,...">text</d>）
+/// 解析弹幕 XML
+/// 实际数据是 bilibili 8 字段格式：<d p="time,mode,字号,颜色,ctime,pool,uid,dmid">（danmu_api fongmi 接口）
+/// 老 dandanplay 4 字段格式：<d p="time,mode,color,uid"> 也兼容。
 enum DanmakuParser {
     static func parse(_ url: URL) -> [DanmakuItem] {
         guard let data = try? Data(contentsOf: url) else { return [] }
@@ -30,7 +32,10 @@ enum DanmakuParser {
             guard parts.count >= 4, !text.isEmpty else { return }
             let time = Double(parts[0]) ?? 0
             let mode = Int(parts[1]) ?? 1
-            let color = UInt32(parts[2]) ?? 0xFFFFFF
+            // bilibili 格式：time,mode,字号,颜色,…（颜色在 index 3，1.2.36 之前误读 index 2 字号 → 弹幕全黑）
+            let color: UInt32 = parts.count >= 8
+                ? (UInt32(parts[3]) ?? 0xFFFFFF)
+                : (UInt32(parts[2]) ?? 0xFFFFFF)
             out.append(DanmakuItem(time: time, mode: mode, color: color, text: text))
         }
         out.sort { $0.time < $1.time }
@@ -47,7 +52,8 @@ private extension UIColor {
     }
 }
 
-/// 弹幕画布（CADisplayLink 驱动；滚动/顶部/底部三种模式；样式读 DanmakuSettings）
+/// 弹幕画布（CADisplayLink 驱动；**按媒体时间定位**：暂停即冻结、快进/倍速跟随，和视频完全同步。
+/// 没空行就丢弃该条（不再随机塞行 → 不再叠在一起），行距/行数/显示区域/间隔都按设置走。
 final class DanmakuCanvas: UIView {
     var items: [DanmakuItem] = [] { didSet { resetAll() } }
     var enabled = true { didSet { isHidden = !enabled } }
@@ -60,10 +66,10 @@ final class DanmakuCanvas: UIView {
         let mode: Int
         var x: CGFloat
         let width: CGFloat
-        let speed: CGFloat
-        let born: CFTimeInterval
-        let life: CFTimeInterval
-        init(label: UILabel, mode: Int, x: CGFloat, width: CGFloat, speed: CGFloat, born: CFTimeInterval, life: CFTimeInterval) {
+        let speed: CGFloat       // pt / 媒体秒
+        let born: Double         // 媒体时间 spawn 时刻
+        let life: Double         // 固定弹幕存活（媒体秒）
+        init(label: UILabel, mode: Int, x: CGFloat, width: CGFloat, speed: CGFloat, born: Double, life: Double) {
             self.label = label
             self.mode = mode
             self.x = x
@@ -78,8 +84,7 @@ final class DanmakuCanvas: UIView {
     private var nextIndex = 0
     private var lastProcessed = -1.0
     private var link: CADisplayLink?
-    private var lastTick: CFTimeInterval = 0
-    private var rowBusyUntil: [CFTimeInterval] = []
+    private var rowBusyUntil: [Double] = []
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -109,14 +114,12 @@ final class DanmakuCanvas: UIView {
         nextIndex = 0
         lastProcessed = -1
         rowBusyUntil.removeAll()
+        staticRowsBusy.removeAll()
     }
 
     private var cfg: DanmakuConfig { DanmakuSettings.getConfig() }
 
     @objc private func tick(_ link: CADisplayLink) {
-        let now = link.timestamp
-        let dt = lastTick == 0 ? 0 : CGFloat(min(0.1, now - lastTick))
-        lastTick = now
         guard enabled, !items.isEmpty, let ct = currentTime else { return }
         let t = ct() + Double(timeOffsetMs) / 1000.0
 
@@ -124,27 +127,27 @@ final class DanmakuCanvas: UIView {
         if abs(t - lastProcessed) > 1.5 || t < lastProcessed - 0.2 {
             resetAll()
             nextIndex = lowerBound(t)
-            lastProcessed = t
         }
         lastProcessed = t
 
-        // 按时间投放
+        // 按时间投放（暂停时 t 不动 → 不会继续投）
         while nextIndex < items.count && items[nextIndex].time <= t {
-            spawn(items[nextIndex], now: now)
+            spawn(items[nextIndex], at: t)
             nextIndex += 1
         }
 
-        // 推进
+        // 推进：位置完全由媒体时间 t 推出 → 暂停冻结、倍速同步（旧版用墙钟 dt，暂停还滚）
         var i = 0
         while i < active.count {
             let a = active[i]
             var dead = false
             if a.mode == 1 || a.mode == 2 || a.mode == 3 {
-                a.x -= a.speed * dt
-                a.label.frame.origin.x = a.x
-                if a.x + a.width < 0 { dead = true }
+                let x = bounds.width - a.speed * CGFloat(max(0.0, t - a.born))
+                a.x = x
+                a.label.frame.origin.x = x
+                if x + a.width < 0 { dead = true }
             } else {
-                if now - a.born > a.life { dead = true }
+                if t - a.born > a.life { dead = true }
             }
             if dead {
                 a.label.removeFromSuperview()
@@ -165,7 +168,7 @@ final class DanmakuCanvas: UIView {
         return lo
     }
 
-    private func spawn(_ item: DanmakuItem, now: CFTimeInterval) {
+    private func spawn(_ item: DanmakuItem, at t: Double) {
         let c = cfg
         if active.count >= c.maxOnScreen { return }
         let scroll = item.mode == 1 || item.mode == 2 || item.mode == 3
@@ -212,51 +215,57 @@ final class DanmakuCanvas: UIView {
         let w = label.bounds.width
         let h = label.bounds.height
         guard w > 0, h > 0, bounds.width > 0 else { return }
-
+        let rowH = h * CGFloat(c.lineSpacing)
         addSubview(label)
 
         if scroll {
             let dur = max(1.0, Double(c.durationMs) / 1000.0)
             let speed = (bounds.width + w) / CGFloat(dur)
             let area = bounds.height * CGFloat(c.scrollAreaRatio)
-            let rowCount = max(1, Int(area / h))
-            if rowBusyUntil.count < rowCount { rowBusyUntil = [CFTimeInterval](repeating: 0, count: rowCount) }
+            var rowCount = max(1, Int(area / rowH))
+            if c.maxScrollLines > 0 { rowCount = min(rowCount, c.maxScrollLines) }
+            if rowBusyUntil.count < rowCount { rowBusyUntil = [Double](repeating: 0, count: rowCount) }
             var row = -1
-            for r in 0..<rowCount where rowBusyUntil[r] <= now {
+            for r in 0..<rowCount where rowBusyUntil[r] <= t {
                 row = r
                 break
             }
-            if row < 0 { row = Int.random(in: 0..<rowCount) }
-            let enterTime = CFTimeInterval(w / speed) + 0.15
-            rowBusyUntil[row] = now + enterTime
-            let y = CGFloat(row) * h
-            label.frame = CGRect(x: bounds.width, y: y, width: w, height: h)
-            active.append(ActiveItem(label: label, mode: item.mode, x: bounds.width, width: w, speed: speed, born: now, life: 0))
+            // 没有空行 → 丢弃这条（旧版随机塞行 → 叠在一起看不清）
+            if row < 0 {
+                label.removeFromSuperview()
+                return
+            }
+            let enterTime = Double(w / speed) + 0.15
+            rowBusyUntil[row] = t + enterTime + Double(c.scrollGapRatio) * 0.4
+            label.frame = CGRect(x: bounds.width, y: CGFloat(row) * rowH, width: w, height: h)
+            active.append(ActiveItem(label: label, mode: item.mode, x: bounds.width, width: w, speed: speed, born: t, life: 0))
         } else if top {
-            let life = CFTimeInterval(max(0.5, Double(c.fixedDurationMs) / 1000.0))
-            let maxRows = max(1, Int(bounds.height * 0.4 / h))
-            let row = pickStaticRow(maxRows: maxRows, now: now, life: life)
-            label.frame = CGRect(x: (bounds.width - w) / 2, y: CGFloat(row) * h, width: w, height: h)
-            active.append(ActiveItem(label: label, mode: item.mode, x: label.frame.origin.x, width: w, speed: 0, born: now, life: life))
+            let life = max(0.5, Double(c.fixedDurationMs) / 1000.0)
+            var maxRows = max(1, Int(bounds.height * 0.4 / rowH))
+            if c.maxTopLines > 0 { maxRows = min(maxRows, c.maxTopLines) }
+            let row = pickStaticRow(maxRows: maxRows, at: t, life: life)
+            label.frame = CGRect(x: (bounds.width - w) / 2, y: CGFloat(row) * rowH, width: w, height: h)
+            active.append(ActiveItem(label: label, mode: item.mode, x: label.frame.origin.x, width: w, speed: 0, born: t, life: life))
         } else {
-            let life = CFTimeInterval(max(0.5, Double(c.fixedDurationMs) / 1000.0))
-            let maxRows = max(1, Int(bounds.height * 0.3 / h))
-            let row = pickStaticRow(maxRows: maxRows, now: now, life: life)
-            label.frame = CGRect(x: (bounds.width - w) / 2, y: bounds.height - h - CGFloat(row) * h, width: w, height: h)
-            active.append(ActiveItem(label: label, mode: item.mode, x: label.frame.origin.x, width: w, speed: 0, born: now, life: life))
+            let life = max(0.5, Double(c.fixedDurationMs) / 1000.0)
+            var maxRows = max(1, Int(bounds.height * 0.3 / rowH))
+            if c.maxBottomLines > 0 { maxRows = min(maxRows, c.maxBottomLines) }
+            let row = pickStaticRow(maxRows: maxRows, at: t, life: life)
+            label.frame = CGRect(x: (bounds.width - w) / 2, y: bounds.height - h - CGFloat(row) * rowH, width: w, height: h)
+            active.append(ActiveItem(label: label, mode: item.mode, x: label.frame.origin.x, width: w, speed: 0, born: t, life: life))
         }
     }
 
-    private var staticRowsBusy: [CFTimeInterval] = []
+    private var staticRowsBusy: [Double] = []
 
-    private func pickStaticRow(maxRows: Int, now: CFTimeInterval, life: CFTimeInterval) -> Int {
-        if staticRowsBusy.count < maxRows { staticRowsBusy = [CFTimeInterval](repeating: 0, count: maxRows) }
-        for r in 0..<maxRows where staticRowsBusy[r] <= now {
-            staticRowsBusy[r] = now + life * 0.7
+    private func pickStaticRow(maxRows: Int, at t: Double, life: Double) -> Int {
+        if staticRowsBusy.count < maxRows { staticRowsBusy = [Double](repeating: 0, count: maxRows) }
+        for r in 0..<maxRows where staticRowsBusy[r] <= t {
+            staticRowsBusy[r] = t + life * 0.7
             return r
         }
         let r = Int.random(in: 0..<maxRows)
-        staticRowsBusy[r] = now + life * 0.7
+        staticRowsBusy[r] = t + life * 0.7
         return r
     }
 }

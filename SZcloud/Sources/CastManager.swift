@@ -36,10 +36,36 @@ final class CastManager: ObservableObject {
         discovering = true
         devices = []
         work.async { [weak self] in
-            let found = CastDiscovery.ssdp(timeout: 3.0)
+            var found = CastDiscovery.ssdp(timeout: 2.5)
+            if found.isEmpty {
+                // SSDP 组播没人回应（雷鸟/TCL 的 DMR 只开 HTTP 端口、不答 M-SEARCH）→ 扫局域网兜底
+                found = CastDiscovery.subnetScan()
+            }
             DispatchQueue.main.async {
                 self?.devices = found
                 self?.discovering = false
+            }
+        }
+    }
+
+    /// 手动添加：用户输入电视 IP → 常见 DLNA 端口探测
+    func addManual(_ text: String) {
+        let host = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, !discovering else { return }
+        discovering = true
+        work.async { [weak self] in
+            let ports = [16574, 49152, 49153, 49154, 9197, 1400, 8060, 8008, 8009, 80, 8080, 5000]
+            let d = CastDiscovery.probeHost(host, ports: ports, timeout: 1.0)
+            DispatchQueue.main.async {
+                self?.discovering = false
+                if let d = d {
+                    if !(self?.devices.contains(where: { $0.id == d.id }) ?? false) {
+                        self?.devices.insert(d, at: 0)
+                    }
+                    AppModel.shared.showToast("已找到 \(d.name)")
+                } else {
+                    AppModel.shared.showToast("没在 \(host) 上找到 DLNA 服务")
+                }
             }
         }
     }
@@ -65,6 +91,8 @@ final class CastManager: ObservableObject {
                 if ok2 {
                     self.castingDevice = device
                     self.castingName = device.name
+                    // 投屏期间静音保活：App 退后台/锁屏时本地代理不被挂起（否则电视断流）
+                    AudioKeepAlive.shared.setCastHold(true)
                     completion(true, "已投屏到 \(device.name)")
                 } else {
                     px.stop()
@@ -78,6 +106,7 @@ final class CastManager: ObservableObject {
     func stopCast() {
         guard let d = castingDevice else {
             work.async { [weak self] in self?.stopProxyLocked() }
+            DispatchQueue.main.async { AudioKeepAlive.shared.setCastHold(false) }
             return
         }
         work.async { [weak self] in
@@ -86,6 +115,7 @@ final class CastManager: ObservableObject {
             DispatchQueue.main.async {
                 self?.castingDevice = nil
                 self?.castingName = nil
+                AudioKeepAlive.shared.setCastHold(false)
             }
         }
     }
@@ -95,6 +125,7 @@ final class CastManager: ObservableObject {
         proxy?.stop()
         proxy = nil
     }
+    // 注：手机只投屏不控制（用户要求）——不提供播放/暂停/进度遥控；只有用户点「停止投屏」才发 AVTransport Stop。
 }
 
 // MARK: - SSDP 发现 + 描述 XML 解析
@@ -108,19 +139,23 @@ enum CastDiscovery {
         var tv = timeval(tv_sec: 0, tv_usec: 300_000)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        let msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n"
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = CFSwapInt16HostToBig(1900)
         addr.sin_addr = in_addr(s_addr: inet_addr("239.255.255.250"))
-        _ = msg.withCString { p in
-            sendto(fd, p, strlen(p), 0,
-                   withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { $0 } },
-                   socklen_t(MemoryLayout<sockaddr_in>.size))
+        // 多发几种 ST：有些设备只回 rootdevice / ssdp:all
+        for st in ["urn:schemas-upnp-org:device:MediaRenderer:1", "upnp:rootdevice", "ssdp:all"] {
+            let msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: \(st)\r\n\r\n"
+            _ = msg.withCString { p in
+                sendto(fd, p, strlen(p), 0,
+                       withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { $0 } },
+                       socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
         }
 
         var seen = Set<String>()
         var out: [CastManager.Device] = []
+        var replies = 0
         let deadline = Date().addingTimeInterval(timeout)
         var buf = [UInt8](repeating: 0, count: 4096)
         var from = sockaddr_in()
@@ -130,6 +165,7 @@ enum CastDiscovery {
                              withUnsafeMutablePointer(to: &from) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { $0 } },
                              &flen)
             if n <= 0 { continue }
+            replies += 1
             let s = String(bytes: buf[0..<n], encoding: .utf8) ?? ""
             var loc: String? = nil
             for line in s.components(separatedBy: "\r\n") {
@@ -140,6 +176,109 @@ enum CastDiscovery {
             guard let loc = loc, !seen.contains(loc), let locURL = URL(string: loc) else { continue }
             seen.insert(loc)
             if let dev = describe(location: locURL) { out.append(dev) }
+        }
+        PlayerDiag.log("ssdp: replies=\(replies) devices=\(out.count)")
+        return out
+    }
+
+    // ---- 子网探测（SSDP 组播不通时的兜底：雷鸟/TCL 的 DMR 只开 HTTP 16574 端口、不答 M-SEARCH）----
+
+    static func subnetScan() -> [CastManager.Device] {
+        guard let (ip, mask) = localIPCidr() else { return [] }
+        let hosts = hostsInSubnet(ip: ip, mask: mask)
+        let ports = [16574, 49152, 49153]
+        let sem = DispatchSemaphore(value: 48)
+        let lock = NSLock()
+        var out: [CastManager.Device] = []
+        let group = DispatchGroup()
+        for h in hosts {
+            sem.wait()
+            group.enter()
+            DispatchQueue.global().async {
+                if let d = probeHost(h, ports: ports, timeout: 0.7) {
+                    lock.lock()
+                    if !out.contains(where: { $0.id == d.id }) { out.append(d) }
+                    lock.unlock()
+                }
+                sem.signal()
+                group.leave()
+            }
+        }
+        group.wait()
+        PlayerDiag.log("subnetScan: \(hosts.count) hosts → \(out.count) devices")
+        return out
+    }
+
+    /// 探一台主机的若干端口，看 / 是不是 UPnP description（有 AVTransport 才算）
+    static func probeHost(_ host: String, ports: [Int], timeout: TimeInterval) -> CastManager.Device? {
+        for p in ports {
+            guard let u = URL(string: "http://\(host):\(p)/") else { continue }
+            guard let data = httpGetData(u, timeout: timeout) else { continue }
+            if let d = parseDescription(data: data, base: u) { return d }
+        }
+        return nil
+    }
+
+    static func parseDescription(data: Data, base: URL) -> CastManager.Device? {
+        guard let xml = String(data: data, encoding: .utf8), xml.contains("AVTransport") else { return nil }
+        let name = tag(xml, "friendlyName") ?? base.host ?? "电视"
+        let urlBase = tag(xml, "URLBase").flatMap { URL(string: $0) } ?? base
+        guard let ctl = avTransportControl(xml: xml, base: urlBase) else { return nil }
+        return CastManager.Device(id: base.absoluteString, name: name, control: ctl)
+    }
+
+    static func localIPCidr() -> (String, String)? {
+        var addrs: UnsafeMutablePointer<ifaddrs>? = nil
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return nil }
+        defer { freeifaddrs(addrs) }
+        var found: (String, String)? = nil
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let a = cur {
+            let p = a.pointee
+            if let sa = p.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET), let nm = p.ifa_netmask {
+                let name = String(cString: p.ifa_name)
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    var mhost = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(nm, socklen_t(nm.pointee.sa_len), &mhost, socklen_t(mhost.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let mask = String(cString: mhost)
+                        let priv = ip.hasPrefix("192.168.") || ip.hasPrefix("10.") || ip.hasPrefix("172.")
+                        if name == "en0" && priv { return (ip, mask) }
+                        if priv && found == nil { found = (ip, mask) }
+                    }
+                }
+            }
+            cur = p.ifa_next
+        }
+        return found
+    }
+
+    static func ipv4ToU32(_ s: String) -> UInt32? {
+        let parts = s.split(separator: ".")
+        guard parts.count == 4 else { return nil }
+        var r: UInt32 = 0
+        for p in parts {
+            guard let v = UInt32(p), v <= 255 else { return nil }
+            r = (r << 8) | v
+        }
+        return r
+    }
+
+    static func u32ToIPv4(_ v: UInt32) -> String {
+        "\(v >> 24).\((v >> 16) & 0xFF).\((v >> 8) & 0xFF).\(v & 0xFF)"
+    }
+
+    static func hostsInSubnet(ip: String, mask: String) -> [String] {
+        guard let ipN = ipv4ToU32(ip), let maskN = ipv4ToU32(mask) else { return [] }
+        let net = ipN & maskN
+        let bcast = net | ~maskN
+        if bcast <= net { return [] }
+        var out: [String] = []
+        var x = net &+ 1
+        while x < bcast && out.count < 512 {
+            out.append(u32ToIPv4(x))
+            x &+= 1
         }
         return out
     }

@@ -1,50 +1,66 @@
 import Foundation
 import AVFoundation
 
-/// 下载期间的静音音频保活（LC/后台不被 iOS 挂起）：
+/// 下载/投屏期间的静音音频保活（LC/后台不被 iOS 挂起）：
 /// - 运行时生成 1 秒 44.1kHz 单声道 16bit 的静音 WAV 循环播放（音量 0）
 /// - 不写 MPNowPlayingInfoCenter（锁屏/控制中心不会出现我们的媒体卡片）
 /// - mixWithOthers：不打断别的 App 的声音（别的视频照常响）
 /// - 自愈：被独占音频会话的 App（视频/来电）打断后，中断结束/看门狗（5s）立刻重新拉起
-/// - 只在有下载任务运行时开启，队列空闲即停
+/// - 两个独立持有者：下载（start/stop）与投屏（setCastHold）；任一在 = 保活
 final class AudioKeepAlive {
     static let shared = AudioKeepAlive()
 
     private var player: AVAudioPlayer?
-    private var active = false
+    private var active = false      // 下载保活
+    private var castHold = false    // 投屏保活（本地代理要活着，电视不断流）
     private var watchdog: Timer?
     private var observer: NSObjectProtocol?
+
+    private var shouldRun: Bool { active || castHold }
 
     private init() {}
 
     func start() {
-        guard !active else { return }
         active = true
+        begin()
+    }
+
+    func stop() {
+        active = false
+        if !castHold { shutdown() }
+    }
+
+    /// 投屏期间调用 true / 停止投屏调 false
+    func setCastHold(_ on: Bool) {
+        castHold = on
+        if on { begin() } else if !active { shutdown() }
+    }
+
+    private func begin() {
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.shouldRun else { return }
             self.ensurePlayer()
             self.ensureSelfHeal()
             self.playIfNeeded()
         }
     }
 
-    func stop() {
-        guard active else { return }
-        active = false
+    private func shutdown() {
         DispatchQueue.main.async { [weak self] in
-            self?.player?.stop()
-            self?.watchdog?.invalidate()
-            self?.watchdog = nil
-            if let o = self?.observer {
+            guard let self = self, !self.shouldRun else { return }
+            self.player?.stop()
+            self.watchdog?.invalidate()
+            self.watchdog = nil
+            if let o = self.observer {
                 NotificationCenter.default.removeObserver(o)
-                self?.observer = nil
+                self.observer = nil
             }
         }
     }
 
     /// 恢复播放（静音音量 0；被中断/被别的 App 抢了会话时重新激活）
     private func playIfNeeded() {
-        guard active else { return }
+        guard shouldRun else { return }
         if let p = player, !p.isPlaying {
             try? AVAudioSession.sharedInstance().setActive(true)
             p.volume = 0
