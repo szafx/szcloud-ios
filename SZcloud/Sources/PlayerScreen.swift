@@ -57,6 +57,7 @@ final class PlayerCore: ObservableObject {
         pip = p
         p.setAutoStartEnabled(true)
         canvas.currentTime = { [weak self] in self?.mpv.position ?? 0 }
+        canvas.isPlaying = { [weak self] in !(self?.mpv.paused ?? true) }
         canvas.enabled = showDanmaku
         canvas.timeOffsetMs = DanmakuSettings.timeOffsetMs
         play(index)
@@ -281,6 +282,7 @@ struct PlayerScreen: View {
     // 手势中间状态
     @State private var dragStartPos = 0.0
     @State private var dragSeekTarget = 0.0
+    @State private var seeking = false
     @State private var dragStartBright = 0.5
     @State private var dragStartVol = 100.0
     @State private var holdingSpeed = false
@@ -430,11 +432,17 @@ struct PlayerScreen: View {
             NowPlaying.shared.onSeek = { [weak core] t in core?.mpv.seek(to: t) }
             NowPlaying.shared.start()
             scheduleHide()
-            // LC 等容器环境 requestGeometryUpdate 不生效（默认竖屏）→ 0.35s 后还竖着就 UI 自转（假横屏）
+            // LC 等容器环境 requestGeometryUpdate 不生效（默认竖屏）→ 0.35s 还竖：先试老式 UIDevice 方向 hack，
+            // 再等 0.3s 还竖 → UI 自转（假横屏）
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 if !fakeLandscape && currentOrientation() == .portrait {
-                    fakeLandscape = true
-                    PlayerDiag.log("onAppear: system stayed portrait → fakeLandscape")
+                    legacyForceOrientation(.landscape)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        if !fakeLandscape && currentOrientation() == .portrait {
+                            fakeLandscape = true
+                            PlayerDiag.log("onAppear: system stayed portrait → fakeLandscape")
+                        }
+                    }
                 }
             }
         }
@@ -580,7 +588,7 @@ struct PlayerScreen: View {
                         .padding(.horizontal, 16)
                         .padding(.top, 6)
                     HStack {
-                        Text(timeStr(core.mpv.position))
+                        Text(timeStr(seeking ? dragSeekTarget : core.mpv.position))
                         Spacer()
                         Text(timeStr(core.mpv.duration))
                     }
@@ -704,7 +712,8 @@ struct PlayerScreen: View {
     private var seekBar: some View {
         GeometryReader { geo in
             let dur = max(0.1, core.mpv.duration)
-            let pos = min(max(0, core.mpv.position), dur)
+            // 1.2.38: 拖动时圆圈/蓝条跟手指走（之前读 mpv.position — seek 要松手才发生 → 圈不动）
+            let pos = min(max(0, seeking ? dragSeekTarget : core.mpv.position), dur)
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.white.opacity(0.25)).frame(height: 3)
                 Capsule().fill(Color(hex: 0x06A7FF))
@@ -719,12 +728,14 @@ struct PlayerScreen: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { v in
                         let frac = min(max(0, v.location.x / geo.size.width), 1)
+                        seeking = true
                         dragSeekTarget = Double(frac) * dur
                         widget = .seek
                         widgetText = timeStr(dragSeekTarget)
                     }
                     .onEnded { _ in
                         core.mpv.seek(to: dragSeekTarget)
+                        seeking = false
                         widget = nil
                         scheduleHide()
                     }
@@ -857,13 +868,15 @@ struct PlayerScreen: View {
         }
         // 横屏用双侧 .landscape：LiveContainer 里单侧 landscapeRight 容易被掰回
         forceOrientation(.landscape)
-        // 系统没转过去（LC 里 requestGeometryUpdate 无效且无报错）→ 0.35s 后 UI 自转兜底
+        // 系统没转过去（LC 里 requestGeometryUpdate 无效且无报错）→ 先试 UIDevice hack，再不行 UI 自转兜底
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            if !fakeLandscape {
-                let o = currentOrientation()
-                if o == .portrait {
-                    fakeLandscape = true
-                    PlayerDiag.log("rotate: system stayed portrait → fakeLandscape")
+            if !fakeLandscape && currentOrientation() == .portrait {
+                legacyForceOrientation(.landscape)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    if !fakeLandscape && currentOrientation() == .portrait {
+                        fakeLandscape = true
+                        PlayerDiag.log("rotate: system stayed portrait → fakeLandscape")
+                    }
                 }
             }
         }

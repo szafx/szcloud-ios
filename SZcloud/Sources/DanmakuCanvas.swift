@@ -85,6 +85,8 @@ final class DanmakuCanvas: UIView {
     private var lastProcessed = -1.0
     private var link: CADisplayLink?
     private var rowBusyUntil: [Double] = []
+    private var smoothT: Double = 0
+    private var lastWall: CFTimeInterval = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -94,6 +96,17 @@ final class DanmakuCanvas: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// 尺寸大幅变化（竖↔横 / 假横屏旋转）→ 清掉旧弹幕重来（旧标签字号是按旧高度算的）
+    private var lastLayoutSize: CGSize = .zero
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let s = bounds.size
+        if lastLayoutSize.width > 0 && (abs(s.width - lastLayoutSize.width) > 40 || abs(s.height - lastLayoutSize.height) > 40) {
+            resetAll()
+        }
+        lastLayoutSize = s
+    }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
@@ -121,7 +134,22 @@ final class DanmakuCanvas: UIView {
 
     @objc private func tick(_ link: CADisplayLink) {
         guard enabled, !items.isEmpty, let ct = currentTime else { return }
-        let t = ct() + Double(timeOffsetMs) / 1000.0
+        let now = link.timestamp
+        let dt = lastWall == 0 ? 0 : min(0.1, now - lastWall)
+        lastWall = now
+        let raw = ct() + Double(timeOffsetMs) / 1000.0
+        // mpv.position 只有 0.25s 粒度（MPVController 节流）→ 帧间用墙钟插值，否则弹幕 4fps 一卡一卡
+        // 暂停时 isPlaying()==false → smoothT 贴 raw（冻结）；播放时按 dt 推进并回贴 raw
+        let playing = isPlaying?() ?? true
+        if abs(raw - smoothT) > 0.4 {
+            smoothT = raw                     // 起播 / seek 跳变 → 直接贴
+        } else if playing {
+            smoothT += dt
+            if abs(smoothT - raw) > 0.35 { smoothT = raw }
+        } else {
+            smoothT = raw
+        }
+        let t = smoothT
 
         // seek 检测：时间大幅跳变 → 重置重扫
         if abs(t - lastProcessed) > 1.5 || t < lastProcessed - 0.2 {
@@ -179,7 +207,8 @@ final class DanmakuCanvas: UIView {
         if bottom && !c.showBottom { return }
         if !scroll && !top && !bottom { return }
 
-        let baseFont: CGFloat = 17.0 * CGFloat(c.textScale) * max(0.7, bounds.height / 360.0)
+        // 原来只 max(0.7, 高/360)：竖屏(932)时 ×2.59 → 44pt 巨字（用户 1.2.37 截图）；上限 clamp 1.3
+        let baseFont: CGFloat = 17.0 * CGFloat(c.textScale) * max(0.7, min(1.3, bounds.height / 360.0))
         let font: UIFont = c.textBold
             ? UIFont.systemFont(ofSize: baseFont, weight: .bold)
             : UIFont.systemFont(ofSize: baseFont, weight: .medium)
