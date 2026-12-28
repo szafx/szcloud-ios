@@ -39,6 +39,7 @@ enum SheetKind: Identifiable {
     case uploadMode(files: [URL])
     case dirPicker(opera: String, items: [BFile])
     case clearTasks(ids: [String]?)
+    case clearXlTasks(ids: [String]?)   // 1.2.47: 迅雷任务删除记录（对齐 clearTasks）
     case boostPicker
     case trial
     case xlTrial
@@ -54,6 +55,7 @@ enum SheetKind: Identifiable {
         case .uploadMode(let fs): return "uploadMode-\(fs.count)"
         case .dirPicker(let op, _): return "dirPicker-\(op)"
         case .clearTasks: return "clearTasks"
+        case .clearXlTasks: return "clearXlTasks"
         case .boostPicker: return "boostPicker"
         case .trial: return "trial"
         case .xlTrial: return "xlTrial"

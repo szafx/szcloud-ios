@@ -477,6 +477,29 @@ enum XunleiApi {
         return (Int64(jstr(q, "usage")) ?? 0, Int64(jstr(q, "limit")) ?? 0)
     }
 
+    /// 1.2.47: 迅雷账号昵称+头像（12-25 抓包：dy1-vip-ssl /logininfo/compose，Bearer + x-captcha-token + UA okhttp/5.3.0）
+    /// 响应 data.common.nickname / avatar（无自定义头像时 avatar = .../avatar/default → 当空处理，用占位图标）
+    static func userProfile() throws -> (nickname: String, avatar: String) {
+        ensureFresh()
+        let ts = Int64(Date().timeIntervalSince1970 * 1000)
+        let path = "/logininfo/compose?t=\(ts)&info=download-browser-shiting"
+        try shieldInit("GET:/logininfo/compose", meta: ["user_id": userId])
+        let h: [String: String] = [
+            "accept": "application/json, text/plain, */*",
+            "vip_brand_icon_version": "1",
+            "authorization": "Bearer " + accessToken,
+            "x-captcha-token": captchaToken,
+            "user-agent": "okhttp/5.3.0",
+        ]
+        let r = try http("GET", "https://dy1-vip-ssl.xunlei.com" + path, headers: h, body: nil, timeout: 20)
+        guard let j = jdict(r.body) else { throw IOException("迅雷资料响应异常 (HTTP \(r.code))") }
+        let data = (j["data"] as? [String: Any]) ?? [:]
+        let common = (data["common"] as? [String: Any]) ?? [:]
+        var avatar = jstr(common, "avatar")
+        if avatar.contains("%s") || avatar.hasSuffix("/avatar/default") { avatar = "" }
+        return (jstr(common, "nickname"), avatar)
+    }
+
     // ---------- 分享（游客读 / 转存） ----------
 
     struct XlShareInfo {

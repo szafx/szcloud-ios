@@ -142,7 +142,8 @@ final class MagnetBridge {
                 if let len = j["length"] as? NSNumber { t.size = len.int64Value }
                 if let d = j["downloaded"] as? NSNumber { t.done = d.int64Value }
                 if let s = j["speed"] as? NSNumber { t.speed = s.int64Value }
-                let paused = (j["paused"] as? Bool) == true
+                // 1.2.47: 以管理器的 paused 为准（节点回报有延迟/失败时，不能把用户点的暂停又翻回 DOWNLOADING）
+                let paused = (j["paused"] as? Bool) == true || t.paused
                 let prog = (j["progress"] as? NSNumber)?.doubleValue ?? 0
                 let done = (j["done"] as? Bool) == true || prog >= 1.0
                 if let e = j["err"] as? String, !e.isEmpty {

@@ -16,6 +16,7 @@ final class XlTask: Identifiable {
     var paused = false
     var cancel = false
     var abort = false
+    var pauseTicket = 0             // 1.2.47: 每 pause 一次 +1 → runCloud 收尾发现票变了就作废本次 run（防快速 暂停→继续 竞态）
     var addedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     var doneAt: Int64 = 0
     var saveFile = ""
@@ -147,14 +148,24 @@ final class XunleiManager: ObservableObject {
     }
 
     private func runCloud(_ t: XlTask) throws {
+        let ticket0 = t.pauseTicket
+        // 1.2.47: 启动链检查点（getFileLink/probeSize 可耗时数秒——期间点了暂停/删除，不能再无条件写 DOWNLOADING 盖掉 PAUSED）
+        // 之前症状：暂停有效但图标弹回 ⏸（status 被 runCloud 覆盖成 downloading）
+        func stopped() -> Bool { t.cancel || t.paused || t.pauseTicket != ticket0 }
+        func stopNow() {
+            if t.paused { t.status = XunleiManager.PAUSED }
+            bump()
+        }
         t.status = XunleiManager.PREPARING
         t.error = ""
         t.abort = false
         bump()
         let link = try XunleiApi.getFileLink(t.fileId)
+        if stopped() { stopNow(); return }
         t.curLink = link
         var total = t.size
         if total <= 0 { total = probeSize(link) }
+        if stopped() { stopNow(); return }
         if total <= 0 { throw IOException("未知文件大小") }
         t.size = total
         if t.saveFile.isEmpty { t.saveFile = uniqueFile(downloadDir(), t.name) }
@@ -170,6 +181,7 @@ final class XunleiManager: ObservableObject {
         defer { try? fh.close() }
         try fh.truncate(atOffset: UInt64(total))
         let fhLock = NSLock()
+        if stopped() { stopNow(); return }
         t.status = XunleiManager.DOWNLOADING
         bump()
 
@@ -182,7 +194,7 @@ final class XunleiManager: ObservableObject {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 defer { group.leave() }
                 do {
-                    try self?.segment(t, fh: fh, fhLock: fhLock, idx: idx, per: per, total: total)
+                    try self?.segment(t, fh: fh, fhLock: fhLock, idx: idx, per: per, total: total, ticket: ticket0)
                 } catch {
                     errBox.lock()
                     if errMsg == nil { errMsg = error.localizedDescription }
@@ -215,6 +227,12 @@ final class XunleiManager: ObservableObject {
             bump()
             return
         }
+        if t.pauseTicket != ticket0 {
+            // 1.2.47: 暂停后又被快速 resume（resume 已置 QUEUED 并重新入队）→ 本次 run 作废，交给队列重新调度
+            // （旧代码此情形会落进 errMsg/不完整 → 先闪一下「失败」再被新 run 覆盖）
+            bump()
+            return
+        }
         errBox.lock()
         let em = errMsg
         errBox.unlock()
@@ -229,14 +247,15 @@ final class XunleiManager: ObservableObject {
     }
 
     /// 单段 Range 下载（可续：segDone[idx] 持久在 task 里）
-    private func segment(_ t: XlTask, fh: FileHandle, fhLock: NSLock, idx: Int, per: Int64, total: Int64) throws {
+    private func segment(_ t: XlTask, fh: FileHandle, fhLock: NSLock, idx: Int, per: Int64, total: Int64, ticket: Int) throws {
         let start = Int64(idx) * per
         var end = min(total, start + per) - 1
         if start > end { return }
         let segLen = end - start + 1
         var failures = 0
         while t.segDone[idx] < segLen {
-            if t.paused || t.cancel || t.abort { return }
+            // 1.2.47: pauseTicket 变了=本次 run 已作废（暂停后快速继续由新 run 接管）→ 段线程退出
+            if t.paused || t.cancel || t.abort || t.pauseTicket != ticket { return }
             var pos = start + t.segDone[idx]
             do {
                 guard let url = URL(string: t.curLink) else { throw IOException("直链非法") }
@@ -280,7 +299,7 @@ final class XunleiManager: ObservableObject {
                 }
                 throw IOException("迅雷 HTTP \(code)")
             } catch {
-                if t.paused || t.cancel || t.abort { return }
+                if t.paused || t.cancel || t.abort || t.pauseTicket != ticket { return }
                 if error.localizedDescription.contains("HTTP 403") || error.localizedDescription.contains("HTTP 410") {
                     if failures < 2, let nl = try? XunleiApi.getFileLink(t.fileId), !nl.isEmpty {
                         failures += 1
@@ -355,7 +374,10 @@ final class XunleiManager: ObservableObject {
     // MARK: - 控制
 
     func pause(_ t: XlTask) {
+        // 1.2.47: 只有进行中/排队态可暂停（多选批量暂停可能带上已完成任务——不能把 DONE 改成 PAUSED）
+        guard t.status == XunleiManager.QUEUED || t.status == XunleiManager.PREPARING || t.status == XunleiManager.DOWNLOADING else { return }
         t.paused = true
+        t.pauseTicket += 1
         abortStreamers(t)
         if t.isMagnet { MagnetBridge.shared.pause(t) }
         t.status = XunleiManager.PAUSED
@@ -365,10 +387,12 @@ final class XunleiManager: ObservableObject {
 
     func resume(_ t: XlTask) {
         if t.cancel { return }
+        // 1.2.47: 只有暂停态才可继续（防止重复入队 → 同任务双 run 竞态）
+        guard t.status == XunleiManager.PAUSED else { return }
         t.paused = false
         if t.isMagnet {
             MagnetBridge.shared.resume(t)
-            if t.status != XunleiManager.DOWNLOADING { t.status = XunleiManager.DOWNLOADING }
+            t.status = XunleiManager.DOWNLOADING
             bump()
             return
         }
@@ -377,8 +401,23 @@ final class XunleiManager: ObservableObject {
         bump()
     }
 
+    /// 1.2.47: 试用窗口刚打开 → 给正在跑的云盘任务换 trial 链并掐断在途连接（段线程会用新链重请求）
+    func applyTrialLinks() {
+        for t in list() where !t.isMagnet {
+            guard t.status == XunleiManager.DOWNLOADING || t.status == XunleiManager.PREPARING else { continue }
+            DispatchQueue.global().async { [weak self] in
+                guard let link = try? XunleiApi.getFileLink(t.fileId), !link.isEmpty else { return }
+                if link != t.curLink {
+                    t.curLink = link
+                    self?.abortStreamers(t)
+                }
+            }
+        }
+    }
+
     /// 失败任务重试（云盘：segDone 保留 → 断点续传）
     func retry(_ t: XlTask) {
+        guard t.status == XunleiManager.FAILED || t.status == XunleiManager.CANCELED else { return }
         t.error = ""
         t.cancel = false; t.paused = false; t.abort = false
         t.status = XunleiManager.QUEUED

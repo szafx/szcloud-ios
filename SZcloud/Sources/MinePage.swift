@@ -4,6 +4,7 @@ import SwiftUI
 struct MinePage: View {
     @ObservedObject var M = AppModel.shared
     @ObservedObject var T = XunleiTrialModel.shared   // 1.2.46: 迅雷试用
+    @ObservedObject var XM = XunleiModel.shared        // 1.2.47: 迅雷昵称/头像
     @ObservedObject var tick = Ticker.shared
     @State private var assetsExpanded = false   // 1.2.21: 我的资产默认折叠
     @State private var xlLogin = false           // 1.2.46: 迅雷登录页
@@ -28,6 +29,9 @@ struct MinePage: View {
         }
         .background(C.bg)
         .fullScreenCover(isPresented: $xlLogin) { XunleiLoginView() }
+        .onAppear {
+            if M.provider == "xunlei" { XM.loadProfileIfStale() }
+        }
     }
 
     @ViewBuilder private var baiduSection: some View {
@@ -98,12 +102,23 @@ struct MinePage: View {
         HStack(spacing: 0) {
             ZStack {
                 Circle().fill(Color(hex: 0xEEF3FB))
-                Icon(name: "ic_nav_mine", size: 30)
+                // 1.2.47: 迅雷头像（/logininfo/compose 的 avatar；无自定义头像时回落占位图标）
+                if XunleiApi.isLoggedIn, !XM.avatar.isEmpty, let u = URL(string: XM.avatar) {
+                    AsyncImage(url: u) { phase in
+                        if let img = phase.image {
+                            img.resizable().scaledToFill()
+                        } else {
+                            Icon(name: "ic_nav_mine", size: 30)
+                        }
+                    }
+                } else {
+                    Icon(name: "ic_nav_mine", size: 30)
+                }
             }
             .frame(width: 56, height: 56)
             .clipShape(Circle())
             VStack(alignment: .leading, spacing: 3) {
-                Text(XunleiApi.isLoggedIn ? (XunleiApi.userId.isEmpty ? "已登录" : "迅雷用户 …" + String(XunleiApi.userId.suffix(6))) : "未登录")
+                Text(xunleiDisplayName)
                     .font(.system(size: 18, weight: .bold))
                     .foregroundColor(C.textMain)
                 Text(XunleiApi.isLoggedIn ? "迅雷云盘账号" : "登录后即可浏览迅雷云盘与下载")
@@ -136,6 +151,13 @@ struct MinePage: View {
         Hairline().padding(.leading, 50)
         aboutRow
         if XunleiApi.isLoggedIn { xunleiLogoutRow }
+    }
+
+    private var xunleiDisplayName: String {
+        if !XunleiApi.isLoggedIn { return "未登录" }
+        if !XM.nickname.isEmpty { return XM.nickname }   // 1.2.47: 迅雷昵称（180****8621 之类）
+        if !XunleiApi.userId.isEmpty { return "迅雷用户 …" + String(XunleiApi.userId.suffix(6)) }
+        return "已登录"
     }
 
     private var xunleiTrialRow: some View {
@@ -180,6 +202,8 @@ struct MinePage: View {
                 xm.loggedIn = false
                 xm.files = []
                 xm.stack = [XlCrumb(id: "", name: "迅雷云盘")]
+                xm.nickname = ""
+                xm.avatar = ""
                 XunleiTrialModel.shared.android = nil
                 XunleiTrialModel.shared.ios = nil
                 M.showToast("已退出迅雷云盘")
@@ -478,7 +502,7 @@ struct MinePage: View {
         .onTapGesture {
             M.alert = AlertKind(
                 title: "关于 SZcloud",
-                message: "SZcloud v\(UpdateManager.APP_VERSION_NAME)\n\n百度网盘文件浏览、快速下载（多媒体路线 / 通用路线）、上传、解压与本地文件管理。",
+                message: "SZcloud v\(UpdateManager.APP_VERSION_NAME)\n\n百度网盘：文件浏览、快速下载（多媒体路线 / 通用路线 / PCDN 通道）、上传、解压与本地文件管理。\n迅雷云盘：文件浏览、下载（10 路并发）、分享转存、磁力下载、每日试用加速。\n本地：解压（zip / 7z）、播放器（弹幕、投屏、画中画）、文件管理。",
                 confirm: "好", cancel: nil, onConfirm: nil)
         }
     }

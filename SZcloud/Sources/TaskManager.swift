@@ -367,6 +367,11 @@ final class TaskManager: ObservableObject {
         t.removed = true
         t.cancelRequested = true
         t.pauseRequested = false
+        // 1.2.47: 正在下载时删除 = 立刻停止（掐断在途请求；此前只是置标志等下一检查点）
+        cond.lock()
+        let wasRunning = running.contains(where: { $0 === t })
+        cond.unlock()
+        if wasRunning { abortTask(t) }
         all.removeAll { $0 === t }
         persist()
         bump()

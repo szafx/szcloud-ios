@@ -30,11 +30,30 @@ final class XunleiModel: ObservableObject {
     @Published var shareStack: [XlCrumb] = [XlCrumb(id: "", name: "资源分享")]
     @Published var shareFiles: [XlFile] = []
     @Published var sharePicked: Set<String> = []
+    // 1.2.47: 迅雷账号昵称/头像（dy1-vip /logininfo/compose）
+    @Published var nickname = ""
+    @Published var avatar = ""
+    private var profileAt: TimeInterval = 0
 
     private init() {}
 
     var curId: String { stack.last?.id ?? "" }
     var pathText: String { stack.map { $0.name }.joined(separator: " / ") }
+
+    /// 1.2.47: 拉迅雷昵称+头像（60s 节流；失败静默）
+    func loadProfileIfStale() {
+        guard XunleiApi.isLoggedIn else { return }
+        let now = Date().timeIntervalSince1970
+        if now - profileAt < 60 { return }
+        profileAt = now
+        DispatchQueue.global().async {
+            guard let p = try? XunleiApi.userProfile() else { return }
+            DispatchQueue.main.async {
+                if !p.nickname.isEmpty { self.nickname = p.nickname }
+                if !p.avatar.isEmpty { self.avatar = p.avatar }
+            }
+        }
+    }
 
     // MARK: - 列表
 
@@ -844,7 +863,10 @@ struct XunleiLoginView: View {
                     busy = false
                     X.loggedIn = true
                     X.showLogin = false
+                    X.nickname = ""      // 1.2.47: 换号后重新拉昵称/头像
+                    X.avatar = ""
                     X.load()
+                    X.loadProfileIfStale()
                     AppModel.shared.showToast("迅雷云盘登录成功")
                 }
             } catch {
@@ -988,9 +1010,11 @@ struct XunleiShareLayer: View {
 }
 
 // MARK: - 传输页的迅雷任务行（1.2.46: 对齐百度 taskRow 布局——42 图标/进度条/(胶囊+done/total)/副行/百分比/右侧圆形按钮）
+// 1.2.47: 长按=进入多选（1:1 复刻百度机制；原「长按=删任务确认」去掉——删除改走左滑 / 多选批量删除）
 
 struct XlTaskRow: View {
     let t: XlTask
+    @ObservedObject var M = AppModel.shared
 
     private func fmtSpeed(_ bps: Int64) -> String {
         if bps <= 0 { return "0 B/s" }
@@ -1008,6 +1032,8 @@ struct XlTaskRow: View {
     private var st: String { t.status }
     private var paused: Bool { st == XunleiManager.PAUSED }
     private var showProg: Bool { (st == XunleiManager.DOWNLOADING || paused) && t.size > 0 }
+    private var checked: Bool { M.taskSelMode && M.taskSelected.contains(t.id) }
+    private var showCircle: Bool { M.taskSelMode || st == XunleiManager.DONE }
 
     var body: some View {
         let subInfo = subText()
@@ -1059,26 +1085,56 @@ struct XlTaskRow: View {
                     .foregroundColor(Color(hex: 0x8A94A6))
                     .padding(.trailing, 4)
             }
-            ZStack {
-                Circle().fill(Color(hex: 0xEAF4FF)).frame(width: 30, height: 30)
-                Icon(name: toggleIcon, size: 18, tint: Color(hex: 0x2E8FFF))
+            if showCircle {
+                CircleCheck(checked: checked, size: 22)
+                    .frame(width: 42, height: 46)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if M.taskSelMode { toggleSel() } else { enterSel() }
+                    }
+            } else {
+                ZStack {
+                    Circle().fill(Color(hex: 0xEAF4FF)).frame(width: 30, height: 30)
+                    Icon(name: toggleIcon, size: 18, tint: Color(hex: 0x2E8FFF))
+                }
+                .frame(width: 42, height: 46)
+                .contentShape(Rectangle())
+                .onTapGesture { mainTap() }
             }
-            .frame(width: 42, height: 46)
-            .contentShape(Rectangle())
-            .onTapGesture { mainTap() }
         }
         .padding(.leading, 14)
         .padding(.trailing, 10)
         .padding(.vertical, 10)
+        .background(checked ? C.selRow : Color.clear)
         .contentShape(Rectangle())
-        .onTapGesture { mainTap() }
-        .onLongPressGesture(minimumDuration: 0.4) { askRemove() }
+        .onTapGesture {
+            if M.taskSelMode { toggleSel() } else { mainTap() }
+        }
+        .onLongPressGesture(minimumDuration: 0.4) {
+            if !M.taskSelMode { enterSel() }
+        }
     }
 
     private var toggleIcon: String {
         if st == XunleiManager.DOWNLOADING || st == XunleiManager.PREPARING || st == XunleiManager.QUEUED { return "ic_op_pause" }
         if st == XunleiManager.PAUSED { return "ic_op_play" }
         return "ic_op_retry"
+    }
+
+    // MARK: - 多选（对齐百度 taskRow：长按进多选 / 多选态点击=勾选切换 / 勾到空自动退出）
+
+    private func enterSel() {
+        M.taskSelMode = true
+        M.taskSelected = [t.id]
+    }
+
+    private func toggleSel() {
+        if let i = M.taskSelected.firstIndex(of: t.id) { M.taskSelected.remove(at: i) }
+        else { M.taskSelected.append(t.id) }
+        if M.taskSelected.isEmpty {
+            M.taskSelMode = false
+            M.taskSelected = []
+        }
     }
 
     private func mainTap() {
@@ -1099,13 +1155,6 @@ struct XlTaskRow: View {
         default:
             break
         }
-    }
-
-    private func askRemove() {
-        AppModel.shared.alert = AlertKind(title: "删除任务「\(t.name)」？", message: "只删任务记录（已下载的文件保留）",
-                                          confirm: "删除", cancel: "取消", onConfirm: {
-            XunleiManager.shared.remove(t)
-        })
     }
 
     private func xlPill() -> some View {

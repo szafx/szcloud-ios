@@ -97,37 +97,107 @@ enum UpdateManager {
             AppModel.shared.showToast("已有更新在下载中…")
             return
         }
-        AppModel.shared.showToast("开始下载 \(fileName)…")
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 60
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         let sess = URLSession(configuration: cfg, delegate: DLDelegate.shared, delegateQueue: nil)
         dlSession = sess
         DLDelegate.shared.begin(fileName: fileName)
+        UpdateCenter.shared.begin(fileName)   // 1.2.47: 进度弹窗（原来只有 2.2s 就消失的 toast，看不到进度）
         let t = sess.downloadTask(with: url)
         dlTask = t
         t.resume()
     }
+
+    /// 1.2.47: 进度弹窗「取消」→ 掐掉下载任务
+    static func cancelDownload() {
+        dlTask?.cancel()
+    }
 }
 
-/// 应用内下载 IPA 的 delegate：进度 toast（节流）+ 下完移到 Documents + 弹系统分享面板
+/// 1.2.47: 应用内更新下载的进度状态（UpdateLayer 弹窗绑定）
+final class UpdateCenter: ObservableObject {
+    static let shared = UpdateCenter()
+
+    @Published var visible = false
+    @Published var fileName = ""
+    @Published var pct = 0
+    @Published var done: Int64 = 0
+    @Published var total: Int64 = 0
+    @Published var speed: Int64 = 0
+    @Published var failed = false
+    @Published var message = ""
+
+    private var lastBytes: Int64 = 0
+    private var lastAt: CFTimeInterval = 0
+
+    private init() {}
+
+    func begin(_ name: String) {
+        DispatchQueue.main.async {
+            self.visible = true
+            self.fileName = name
+            self.pct = 0
+            self.done = 0
+            self.total = 0
+            self.speed = 0
+            self.failed = false
+            self.message = ""
+            self.lastBytes = 0
+            self.lastAt = CFAbsoluteTimeGetCurrent()
+        }
+    }
+
+    /// didWriteData 每包都调 → 0.25s 节流刷新 UI
+    func update(done: Int64, total: Int64) {
+        DispatchQueue.main.async {
+            self.done = done
+            if total > 0 {
+                self.total = total
+                self.pct = Int(min(100, done * 100 / total))
+            }
+            let now = CFAbsoluteTimeGetCurrent()
+            let dt = now - self.lastAt
+            if dt >= 0.25 {
+                self.speed = dt > 0 ? Int64(Double(done - self.lastBytes) / dt) : 0
+                self.lastBytes = done
+                self.lastAt = now
+            }
+        }
+    }
+
+    func finish() {
+        DispatchQueue.main.async { self.visible = false }
+    }
+
+    func fail(_ msg: String) {
+        DispatchQueue.main.async {
+            self.failed = true
+            self.message = msg
+            self.speed = 0
+        }
+    }
+
+    func dismiss() {
+        DispatchQueue.main.async {
+            self.visible = false
+            self.failed = false
+        }
+    }
+}
+
+/// 应用内下载 IPA 的 delegate：进度→UpdateCenter 弹窗；下完移到 Documents + 弹系统分享面板
 final class DLDelegate: NSObject, URLSessionDownloadDelegate {
     static let shared = DLDelegate()
     private var fileName = ""
-    private var lastToast: CFTimeInterval = 0
 
     func begin(fileName: String) {
         self.fileName = fileName
-        lastToast = 0
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
                     totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastToast > 0.8, totalBytesExpectedToWrite > 0 else { return }
-        lastToast = now
-        let pct = Int(totalBytesWritten * 100 / totalBytesExpectedToWrite)
-        AppModel.shared.showToast("下载更新 \(pct)%（\(totalBytesWritten / 1048576)/\(totalBytesExpectedToWrite / 1048576) MB）")
+        UpdateCenter.shared.update(done: totalBytesWritten, total: totalBytesExpectedToWrite)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
@@ -141,6 +211,7 @@ final class DLDelegate: NSObject, URLSessionDownloadDelegate {
                 UpdateManager.dlTask = nil
                 UpdateManager.dlSession?.finishTasksAndInvalidate()
                 UpdateManager.dlSession = nil
+                UpdateCenter.shared.finish()
                 AppModel.shared.showToast("已下载 \(self.fileName)，请选择打开方式")
                 self.shareFile(dst)
             }
@@ -149,7 +220,7 @@ final class DLDelegate: NSObject, URLSessionDownloadDelegate {
                 UpdateManager.dlTask = nil
                 UpdateManager.dlSession?.finishTasksAndInvalidate()
                 UpdateManager.dlSession = nil
-                AppModel.shared.showToast("保存失败：\(error.localizedDescription)")
+                UpdateCenter.shared.fail("保存失败：\(error.localizedDescription)")
             }
         }
     }
@@ -160,7 +231,13 @@ final class DLDelegate: NSObject, URLSessionDownloadDelegate {
             UpdateManager.dlTask = nil
             UpdateManager.dlSession?.finishTasksAndInvalidate()
             UpdateManager.dlSession = nil
-            AppModel.shared.showToast("下载失败：\(e.localizedDescription)")
+            let ns = e as NSError
+            if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled {
+                UpdateCenter.shared.dismiss()
+                AppModel.shared.showToast("已取消下载更新")
+            } else {
+                UpdateCenter.shared.fail(e.localizedDescription)
+            }
         }
     }
 

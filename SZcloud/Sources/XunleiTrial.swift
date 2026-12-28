@@ -38,6 +38,7 @@ final class XunleiTrialModel: ObservableObject {
     @Published var busy = false
     @Published var lastMsg = ""
     @Published var trialUntil: Date? = nil
+    private var lastRefreshAt: TimeInterval = 0
 
     private init() {}
 
@@ -64,6 +65,14 @@ final class XunleiTrialModel: ObservableObject {
     }
 
     // MARK: - 配额查询
+
+    /// 1.2.47: 30s 节流的静默刷新（传输页试用条 0.5s tick 调它；防每次 tick 都打两个 quotas 请求）
+    func refreshIfStale() {
+        let now = Date().timeIntervalSince1970
+        if now - lastRefreshAt < 30 { return }
+        lastRefreshAt = now
+        refresh()
+    }
 
     func refresh() {
         guard XunleiApi.isLoggedIn, !loading else { return }
@@ -153,9 +162,12 @@ final class XunleiTrialModel: ObservableObject {
                 DispatchQueue.main.async {
                     self.busy = false
                     if code == 0 {
-                        self.trialUntil = Date().addingTimeInterval(60)
-                        self.lastMsg = "试用已开启：60 秒内新开的下载走试用链（trial=2）"
+                        // 1.2.47: 服务器试用窗口实际延续 ~2.5-3 分钟（12-25 实测，远超名义 60s）→ 本地窗口按 150s 算；
+                        // 窗口外的 FETCH 链与 PLAY 等价，所以放宽无副作用
+                        self.trialUntil = Date().addingTimeInterval(150)
+                        self.lastMsg = "试用已开启：窗口内的下载走试用链（trial=2）"
                         AppModel.shared.showToast("迅雷试用已开启 60 秒")
+                        XunleiManager.shared.applyTrialLinks()   // 正在跑的任务立刻换试用链
                     } else {
                         let m = XunleiApi.jstr(j, "message")
                         self.lastMsg = "扣量失败：" + (m.isEmpty ? "code \(code)" : m)

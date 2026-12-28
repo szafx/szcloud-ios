@@ -1,18 +1,24 @@
 import SwiftUI
 
 /// 传输页（复刻安卓 pageTasks：任务胶囊 / 日期分组任务卡 / 多选 / 用券加速条 / 剩余空间）
+/// 1.2.47: 按 provider 分隔——百度模式只看百度任务、迅雷模式只看迅雷任务（各自日期分组，互不相通）
 struct TransferPage: View {
     @ObservedObject var M = AppModel.shared
     @ObservedObject var tick = Ticker.shared
-    @ObservedObject var xlm = XunleiManager.shared   // 1.2.44: 迅雷任务
+    @ObservedObject var xlm = XunleiManager.shared        // 1.2.44: 迅雷任务
+    @ObservedObject var xlT = XunleiTrialModel.shared     // 1.2.47: 迅雷试用（底部加速条）
+
+    private var isXl: Bool { M.provider == "xunlei" }
 
     private enum Row: Identifiable {
         case header(String)
         case task(BFTask)
+        case xlTask(XlTask)
         var id: String {
             switch self {
             case .header(let s): return "h-\(s)"
             case .task(let t): return "t-\(t.id)"
+            case .xlTask(let t): return "x-\(t.id)"
             }
         }
     }
@@ -35,36 +41,57 @@ struct TransferPage: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            boostBar
+            if isXl {
+                xlTrialBar
+            } else {
+                boostBar
+            }
             storageRow
         }
         .onAppear {
-            M.maybeRefreshBoostTickets()
+            if isXl { xlT.refreshIfStale() } else { M.maybeRefreshBoostTickets() }
         }
         .onReceive(tick.$n) { _ in
-            if M.tab == 1 { M.maybeRefreshBoostTickets() }
+            if M.tab == 1 {
+                if isXl { xlT.refreshIfStale() } else { M.maybeRefreshBoostTickets() }
+            }
         }
     }
 
     // MARK: - 数据
 
     private var allTasks: [BFTask] { TaskManager.shared.list() }
+    private var xlTasks: [XlTask] { XunleiManager.shared.list() }
 
     private var hasActive: Bool {
-        allTasks.contains {
+        if isXl {
+            return xlTasks.contains {
+                $0.status == XunleiManager.QUEUED || $0.status == XunleiManager.PREPARING || $0.status == XunleiManager.DOWNLOADING
+            }
+        }
+        return allTasks.contains {
             $0.status == BFTask.QUEUED || $0.status == BFTask.PREPARING || $0.status == BFTask.DOWNLOADING
-        } || XunleiManager.shared.list().contains {
-            $0.status == XunleiManager.QUEUED || $0.status == XunleiManager.PREPARING || $0.status == XunleiManager.DOWNLOADING
         }
     }
 
     private var totalSpeed: Int64 {
-        allTasks.filter { $0.status == BFTask.DOWNLOADING }.reduce(0) { $0 + $1.speed }
-            + XunleiManager.shared.list().filter { $0.status == XunleiManager.DOWNLOADING }.reduce(Int64(0)) { $0 + $1.speed }
+        if isXl {
+            return xlTasks.filter { $0.status == XunleiManager.DOWNLOADING }.reduce(Int64(0)) { $0 + $1.speed }
+        }
+        return allTasks.filter { $0.status == BFTask.DOWNLOADING }.reduce(0) { $0 + $1.speed }
     }
 
-    /// 1.2.20: 总下载进度（全部进行中任务 done/size 合计）%
+    /// 1.2.20: 总下载进度（全部进行中任务 done/size 合计）%；1.2.47: 按 provider 分隔
     private var totalProgressPct: Int? {
+        if isXl {
+            let act = xlTasks.filter {
+                $0.status == XunleiManager.QUEUED || $0.status == XunleiManager.PREPARING || $0.status == XunleiManager.DOWNLOADING
+            }
+            let totalSize = act.reduce(Int64(0)) { $0 + max(0, $1.size) }
+            guard totalSize > 0 else { return nil }
+            let totalDone = act.reduce(Int64(0)) { $0 + max(0, $1.done) }
+            return Int(min(100, max(0, totalDone * 100 / totalSize)))
+        }
         let act = allTasks.filter {
             $0.status == BFTask.QUEUED || $0.status == BFTask.PREPARING || $0.status == BFTask.DOWNLOADING
         }
@@ -84,8 +111,13 @@ struct TransferPage: View {
         return s
     }
 
+    /// 当前 provider 下可多选/全选的任务 id
+    private var curTaskIds: [String] {
+        if isXl { return xlTasks.map { $0.id } }
+        return allTasks.map { $0.id }
+    }
+
     private var rows: [Row] {
-        let all = allTasks.reversed()
         var out: [Row] = []
         var lastHeader: String? = nil
         let fullFmt = DateFormatter()
@@ -97,14 +129,36 @@ struct TransferPage: View {
         let now = Date()
         let today = fullFmt.string(from: now)
         let yesterday = fullFmt.string(from: now.addingTimeInterval(-86400))
-        for t in all {
+        func headerOf(_ ts: Int64) -> String {
+            let d = fullFmt.string(from: Date(timeIntervalSince1970: Double(ts) / 1000))
+            if d == today { return "今天" }
+            if d == yesterday { return "昨天" }
+            return dayFmt.string(from: Date(timeIntervalSince1970: Double(ts) / 1000))
+        }
+        if isXl {
+            // 1.2.47: 迅雷任务同款日期分组（完成→doneAt；进行中/失败→当前时间=今天）
+            for t in xlTasks.reversed() {
+                let st = t.status
+                if M.taskFilter == "done" && st != XunleiManager.DONE { continue }
+                if M.taskFilter == "run" && (st == XunleiManager.DONE || st == XunleiManager.FAILED || st == XunleiManager.CANCELED) { continue }
+                if M.taskFilter == "fail" && !(st == XunleiManager.FAILED || st == XunleiManager.CANCELED) { continue }
+                let ts = (st == XunleiManager.DONE && t.doneAt > 0) ? t.doneAt : Int64(Date().timeIntervalSince1970 * 1000)
+                let header = headerOf(ts)
+                if header != lastHeader {
+                    out.append(.header(header))
+                    lastHeader = header
+                }
+                out.append(.xlTask(t))
+            }
+            return out
+        }
+        for t in allTasks.reversed() {
             let st = t.status
             if M.taskFilter == "done" && st != BFTask.DONE { continue }
             if M.taskFilter == "run" && (st == BFTask.DONE || st == BFTask.FAILED || st == BFTask.CANCELED) { continue }
             if M.taskFilter == "fail" && !(st == BFTask.FAILED || st == BFTask.CANCELED) { continue }
             let ts = (st == BFTask.DONE && t.doneAt > 0) ? t.doneAt : Int64(Date().timeIntervalSince1970 * 1000)
-            let d = fullFmt.string(from: Date(timeIntervalSince1970: Double(ts) / 1000))
-            let header = d == today ? "今天" : (d == yesterday ? "昨天" : dayFmt.string(from: Date(timeIntervalSince1970: Double(ts) / 1000)))
+            let header = headerOf(ts)
             if header != lastHeader {
                 out.append(.header(header))
                 lastHeader = header
@@ -135,7 +189,7 @@ struct TransferPage: View {
                         .foregroundColor(C.link)
                         .padding(8)
                         .contentShape(Rectangle())
-                        .onTapGesture { M.taskSelected = allTasks.map { $0.id } }
+                        .onTapGesture { M.taskSelected = curTaskIds }
                 }
                 .padding(.horizontal, 12)
             } else {
@@ -149,7 +203,7 @@ struct TransferPage: View {
                         .foregroundColor(C.link)
                         .padding(6)
                         .contentShape(Rectangle())
-                        .onTapGesture { M.sheet = .clearTasks(ids: nil) }
+                        .onTapGesture { clearAllTap() }
                 }
                 .padding(.horizontal, 16)
             }
@@ -172,7 +226,7 @@ struct TransferPage: View {
     }
 
     private var safeLine: some View {
-        Text("ⓘ 单任务串行下载 · 触发限频自动冷却")
+        Text(isXl ? "ⓘ 迅雷云盘单任务 10 路并发 · 磁力走内置引擎" : "ⓘ 单任务串行下载 · 触发限频自动冷却")
             .font(.system(size: 11))
             .foregroundColor(C.blue2)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -183,10 +237,14 @@ struct TransferPage: View {
     // MARK: - 状态胶囊
 
     private var chipsRow: some View {
-        let all = allTasks
-        let done = all.filter { $0.status == BFTask.DONE }.count
-        let fail = all.filter { $0.status == BFTask.FAILED || $0.status == BFTask.CANCELED }.count
-        let run = all.count - done - fail
+        let allCount = isXl ? xlTasks.count : allTasks.count
+        let done = isXl
+            ? xlTasks.filter { $0.status == XunleiManager.DONE }.count
+            : allTasks.filter { $0.status == BFTask.DONE }.count
+        let fail = isXl
+            ? xlTasks.filter { $0.status == XunleiManager.FAILED || $0.status == XunleiManager.CANCELED }.count
+            : allTasks.filter { $0.status == BFTask.FAILED || $0.status == BFTask.CANCELED }.count
+        let run = allCount - done - fail
         let items: [(String, String)] = [
             ("全部任务", "all"), ("已完成(\(done))", "done"), ("进行中(\(run))", "run"), ("任务失败(\(fail))", "fail"),
         ]
@@ -219,17 +277,23 @@ struct TransferPage: View {
             Text("同时下载数: 1 ∨")
                 .font(.system(size: 12))
                 .foregroundColor(C.link)
-                .onTapGesture { M.showToast("严格单任务串行（防风控），不可修改") }
+                .onTapGesture {
+                    M.showToast(isXl ? "迅雷云盘单任务 10 路并发（任务队列串行），不可修改" : "严格单任务串行（防风控），不可修改")
+                }
             Rectangle().fill(Color(hex: 0xE3E7EE)).frame(width: 1, height: 10)
                 .padding(.horizontal, 10)
             Text("全部清除")
                 .font(.system(size: 12))
                 .foregroundColor(C.link)
                 .contentShape(Rectangle())
-                .onTapGesture { M.sheet = .clearTasks(ids: nil) }
+                .onTapGesture { clearAllTap() }
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
+    }
+
+    private func clearAllTap() {
+        M.sheet = isXl ? .clearXlTasks(ids: nil) : .clearTasks(ids: nil)
     }
 
     // MARK: - 任务列表
@@ -237,17 +301,6 @@ struct TransferPage: View {
     private var taskList: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                let xlTasks = XunleiManager.shared.list()
-                if !xlTasks.isEmpty {
-                    Text("迅雷云盘任务")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(C.textMain)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.leading, 16)
-                        .padding(.top, 14)
-                        .padding(.bottom, 6)
-                    ForEach(xlTasks) { t in XlTaskRow(t: t) }
-                }
                 ForEach(rows) { row in
                     switch row {
                     case .header(let h):
@@ -259,7 +312,9 @@ struct TransferPage: View {
                             .padding(.top, 14)
                             .padding(.bottom, 6)
                     case .task(let t):
-                        taskRow(t)
+                        SwipeDelete(onDelete: { deleteTask(t) }) { taskRow(t) }
+                    case .xlTask(let t):
+                        SwipeDelete(onDelete: { deleteXlTask(t) }) { XlTaskRow(t: t) }
                     }
                 }
             }
@@ -496,6 +551,20 @@ struct TransferPage: View {
         M.switchTab(2)
     }
 
+    /// 1.2.47: 左滑删除（百度）——下载中删除 = 立刻停止并移除记录（本地已完成文件保留）
+    private func deleteTask(_ t: BFTask) {
+        if M.taskSelMode { return }
+        TaskManager.shared.remove(t)
+        M.showToast("已删除任务记录")
+    }
+
+    /// 1.2.47: 左滑删除（迅雷）——下载中/cancel → abortStreamers → 移除记录
+    private func deleteXlTask(_ t: XlTask) {
+        if M.taskSelMode { return }
+        XunleiManager.shared.remove(t)
+        M.showToast("已删除任务记录")
+    }
+
     private func askRedownload(_ t: BFTask, _ name: String) {
         M.alert = AlertKind(title: "文件不存在",
                             message: "本地文件「\(name)」已被删除。\n是否重新下载？",
@@ -509,6 +578,26 @@ struct TransferPage: View {
     private func taskSelOp(_ op: String) {
         let ids = M.taskSelected
         if ids.isEmpty { return }
+        if isXl {
+            let xm = XunleiManager.shared
+            for t in xm.list() where ids.contains(t.id) {
+                switch op {
+                case "pause":
+                    if t.status == XunleiManager.QUEUED || t.status == XunleiManager.PREPARING || t.status == XunleiManager.DOWNLOADING { xm.pause(t) }
+                case "resume": if t.status == XunleiManager.PAUSED { xm.resume(t) }
+                case "retry": if t.status == XunleiManager.FAILED || t.status == XunleiManager.CANCELED { xm.retry(t) }
+                default: break
+                }
+            }
+            if op == "delete" {
+                let del = ids
+                exitTaskSel()
+                M.sheet = .clearXlTasks(ids: del)
+                return
+            }
+            exitTaskSel()
+            return
+        }
         let tm = TaskManager.shared
         for t in tm.list() where ids.contains(t.id) {
             switch op {
@@ -541,7 +630,59 @@ struct TransferPage: View {
         .background(C.barBg)
     }
 
-    // MARK: - 加速券条
+    // MARK: - 迅雷试用条（1.2.47: 对齐百度「用券加速」底部条——有进行中下载时一键开 60 秒试用）
+
+    private var xlTrialBar: some View {
+        Group {
+            if XunleiApi.isLoggedIn {
+                let left = xlT.trialUntil.map { Int64($0.timeIntervalSinceNow * 1000) } ?? 0
+                if left > 0 {
+                    HStack(spacing: 0) {
+                        Text("⚡ 试用加速中 · 剩余 " + Fmt.countdown(left))
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(C.teal)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 2)
+                } else if xlT.remaining > 0 {
+                    HStack(spacing: 0) {
+                        Text("⚡ 您有 \(xlT.remaining) 次云盘高速下载试用机会")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(C.textMain)
+                        Spacer()
+                        if hasActive {
+                            Text("立即试用")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(C.link)
+                                .cornerRadius(24)
+                                .contentShape(Rectangle())
+                                .onTapGesture { xlT.consume() }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 2)
+                } else if let cd = xlT.cooldownUntil {
+                    HStack(spacing: 0) {
+                        Text("⚡ 云盘高速下载试用 · 下次可用 " + XunleiTrialModel.hms(cd) + " 后")
+                            .font(.system(size: 13))
+                            .foregroundColor(C.textSub)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 2)
+                }
+            }
+        }
+    }
+
+    // MARK: - 加速券条（百度）
 
     private var ticketCount: Int { M.boostTickets.reduce(0) { $0 + $1.count } }
 
@@ -596,5 +737,64 @@ struct TransferPage: View {
             return Fmt.sizeB(free) + "/" + Fmt.sizeB(total)
         }
         return "—"
+    }
+}
+
+// MARK: - 1.2.47: 左滑显示「删除」按钮（对齐百度 App 传输列表交互）
+
+struct SwipeDelete<Content: View>: View {
+    let onDelete: () -> Void
+    @ViewBuilder var content: () -> Content
+    @State private var offset: CGFloat = 0
+
+    private let btnW: CGFloat = 72
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            // 背景红色删除钮（只在左滑后露出）
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Text("删除")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: btnW)
+                    .frame(maxHeight: .infinity)
+                    .background(Color(hex: 0xF4514C))
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeOut(duration: 0.12)) { offset = 0 }
+                        onDelete()
+                    }
+            }
+            content()
+                .background(C.bg)
+                .offset(x: offset)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 24)
+                        .onChanged { v in
+                            guard abs(v.translation.width) > abs(v.translation.height) else { return }
+                            let base: CGFloat = offset < 0 ? -btnW : 0
+                            offset = max(-btnW, min(0, base + v.translation.width))
+                        }
+                        .onEnded { v in
+                            guard abs(v.translation.width) > abs(v.translation.height) else { return }
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                offset = offset < -btnW * 0.45 ? -btnW : 0
+                            }
+                        }
+                )
+            if offset < 0 {
+                // 已展开：点内容区=收起（透明覆盖层；右侧 72pt 留给删除按钮）
+                HStack(spacing: 0) {
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeOut(duration: 0.12)) { offset = 0 }
+                        }
+                    Color.clear.frame(width: btnW).allowsHitTesting(false)
+                }
+            }
+        }
+        .clipped()
     }
 }

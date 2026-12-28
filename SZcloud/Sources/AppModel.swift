@@ -171,6 +171,8 @@ final class AppModel: ObservableObject {
     func setProvider(_ p: String) {
         provider = p
         Prefs.provider = p
+        // 1.2.47: 传输页按 provider 分隔——切网盘时退出任务多选（选中集是随当前列表的）
+        if taskSelMode { taskSelMode = false; taskSelected = [] }
         if p == "xunlei" {
             if XunleiApi.isLoggedIn && XunleiModel.shared.files.isEmpty && !XunleiModel.shared.loading {
                 XunleiModel.shared.load()

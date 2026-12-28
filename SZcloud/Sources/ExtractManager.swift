@@ -28,6 +28,7 @@ final class ExtractManager: ObservableObject {
         var cancelRequested = false
         var pwWrong = false
         var pwAnswer: String? = nil
+        var outDirExisted = true
         let pwCond = NSCondition()
 
         init(src: URL, outDir: URL) {
@@ -78,7 +79,11 @@ final class ExtractManager: ObservableObject {
     func start(_ src: URL) -> Bool {
         if job != nil { return false }
         let outDir = ExtractManager.outDirFor(src)
+        // 1.2.47: 目标目录本来是我们要建的（不存在）→ 取消/失败时清理空目录
+        //（此前密码弹窗点「取消」会留下一个空文件夹——ArchiveUtil.extract 先 createDirectory 再试密码）
+        let outDirExisted = FileManager.default.fileExists(atPath: outDir.path)
         let j = Job(src: src, outDir: outDir)
+        j.outDirExisted = outDirExisted
         job = j
         backgrounded = false
         DispatchQueue.main.async {
@@ -102,6 +107,11 @@ final class ExtractManager: ObservableObject {
                     j.state = ExtractManager.STATE_FAILED
                     j.error = (error as? IOException)?.message ?? error.localizedDescription
                 }
+            }
+            // 1.2.47: 取消/失败（或解出 0 个文件）且目标目录是本次新建的 → 清掉空目录
+            // （密码弹窗点「取消」不再留下空文件夹；有部分文件的半成品目录不动）
+            if !j.outDirExisted && (j.state != ExtractManager.STATE_DONE || j.count == 0) {
+                ExtractManager.pruneEmptyDirs(outDir)
             }
             self.job = nil
             let info = FinishInfo(state: j.state, count: j.count, srcName: src.lastPathComponent,
@@ -141,6 +151,23 @@ final class ExtractManager: ObservableObject {
 
     func dismissFinish() { finish = nil }
     func dismissPassword() { pwPrompt = nil }
+
+    /// 1.2.47: 自底向上删空目录（含 root 自身）——只删空目录，有文件的目录不动
+    static func pruneEmptyDirs(_ root: URL) {
+        let fm = FileManager.default
+        var dirs: [URL] = []
+        if let en = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey]) {
+            for case let u as URL in en {
+                if (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { dirs.append(u) }
+            }
+        }
+        for d in dirs.sorted(by: { $0.path.count > $1.path.count }) {
+            let rest = (try? fm.contentsOfDirectory(atPath: d.path)) ?? []
+            if rest.isEmpty { try? fm.removeItem(at: d) }
+        }
+        let top = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
+        if top.isEmpty { try? fm.removeItem(at: root) }
+    }
 
     // ---------- 递归解压 ----------
 

@@ -734,6 +734,79 @@ struct ClearTasksDialog: View {
     }
 }
 
+// MARK: - 1.2.47: 删除迅雷任务记录对话框（对齐 ClearTasksDialog）
+
+struct ClearXlTasksDialog: View {
+    let ids: [String]?
+    @State private var checked = false
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.35).ignoresSafeArea()
+            VStack(spacing: 0) {
+                Text("删除下载记录")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundColor(C.textMain)
+                    .padding(.top, 22)
+                HStack(spacing: 10) {
+                    CircleCheck(checked: checked, size: 20)
+                    Text("同时删除本地文件")
+                        .font(.system(size: 14))
+                        .foregroundColor(C.textMain)
+                }
+                .padding(.top, 18)
+                .contentShape(Rectangle())
+                .onTapGesture { checked.toggle() }
+                HStack(spacing: 0) {
+                    Text("取消")
+                        .font(.system(size: 15))
+                        .foregroundColor(Color(hex: 0x5A6474))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                        .onTapGesture { AppModel.shared.sheet = nil }
+                    Rectangle().fill(Color(hex: 0xE3E7EE)).frame(width: 0.5, height: 22)
+                    Text("确定")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(C.link)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                        .onTapGesture { confirm() }
+                }
+                .padding(.top, 16)
+            }
+            .frame(width: 300)
+            .background(C.bg)
+            .cornerRadius(14)
+        }
+    }
+
+    private func confirm() {
+        let xm = XunleiManager.shared
+        let fm = FileManager.default
+        for t in xm.list() {
+            let target: Bool
+            if let ids = ids { target = ids.contains(t.id) }
+            else {
+                target = !(t.status == XunleiManager.QUEUED || t.status == XunleiManager.PREPARING || t.status == XunleiManager.DOWNLOADING)
+            }
+            if !target { continue }
+            if checked && t.status == XunleiManager.DONE {
+                if !t.saveFile.isEmpty {
+                    try? fm.removeItem(atPath: t.saveFile)
+                } else if t.isMagnet, !t.name.isEmpty, t.name != "磁力任务" {
+                    // 磁力（webtorrent）：文件在 Download/迅雷云盘/<torrent名>/ 下
+                    let d = xm.downloadDir().appendingPathComponent(t.name)
+                    try? fm.removeItem(at: d)
+                }
+            }
+            xm.remove(t)   // remove → cancel → abortStreamers（正在下的立刻停）
+        }
+        AppModel.shared.sheet = nil
+    }
+}
+
 // MARK: - 上传模式选择（AlertDialog 列表）
 
 struct UploadModeDialog: View {

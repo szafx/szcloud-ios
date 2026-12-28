@@ -26,6 +26,7 @@ struct ContentView: View {
             SheetLayer()
             ExtractLayer()
             UploadLayer()
+            UpdateLayer()   // 1.2.47: 应用内更新下载进度弹窗
             ShareLayer()
             SharePromptLayer()
             XunleiShareLayer()   // 1.2.44: 迅雷分享页
@@ -273,6 +274,8 @@ struct SheetLayer: View {
                 switch s {
                 case .clearTasks(let ids):
                     ClearTasksDialog(ids: ids)
+                case .clearXlTasks(let ids):
+                    ClearXlTasksDialog(ids: ids)
                 case .uploadMode(let files):
                     UploadModeDialog(files: files)
                 case .boostPicker:
@@ -563,6 +566,90 @@ struct UploadLayer: View {
                             .contentShape(Rectangle())
                             .onTapGesture { uc.canceled = true }
                     }
+                    .frame(width: 300)
+                    .background(C.bg)
+                    .cornerRadius(14)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 1.2.47: 应用内更新下载进度弹窗（标题/文件名/进度条/百分比/速度/取消）
+
+struct UpdateLayer: View {
+    @ObservedObject var uc = UpdateCenter.shared
+
+    var body: some View {
+        Group {
+            if uc.visible {
+                ZStack {
+                    Color.black.opacity(0.35).ignoresSafeArea()
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("下载更新")
+                            .font(.system(size: 17, weight: .bold))
+                            .foregroundColor(C.textMain)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.top, 22)
+                        Text(uc.fileName)
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(hex: 0x5A6474))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.top, 10)
+                        if uc.failed {
+                            Text(uc.message.isEmpty ? "下载失败" : uc.message)
+                                .font(.system(size: 13))
+                                .foregroundColor(C.redErr)
+                                .padding(.top, 12)
+                        } else {
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    RoundedRectangle(cornerRadius: 4).fill(Color(hex: 0xE3EAF0)).frame(height: 8)
+                                    RoundedRectangle(cornerRadius: 4).fill(C.brand)
+                                        .frame(width: max(0, geo.size.width * CGFloat(min(100, max(0, uc.pct))) / 100.0), height: 8)
+                                }
+                            }
+                            .frame(height: 8)
+                            .padding(.top, 14)
+                            HStack {
+                                Text("\(uc.pct)%")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundColor(C.brand)
+                                Spacer()
+                                Text(uc.total > 0 ? Fmt.sizeB(uc.done) + " / " + Fmt.sizeB(uc.total) : Fmt.sizeB(uc.done))
+                                    .font(.system(size: 12))
+                                    .foregroundColor(Color(hex: 0x888888))
+                            }
+                            .padding(.top, 8)
+                            if uc.speed > 0 {
+                                Text(Fmt.sizeB(uc.speed) + "/s")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(Color(hex: 0x999999))
+                                    .padding(.top, 4)
+                            }
+                        }
+                        Hairline().padding(.top, 14)
+                        if uc.failed {
+                            Text("好")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(C.link)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .contentShape(Rectangle())
+                                .onTapGesture { uc.dismiss() }
+                        } else {
+                            Text("取消")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(C.link)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .contentShape(Rectangle())
+                                .onTapGesture { UpdateManager.cancelDownload() }
+                        }
+                    }
+                    .padding(.horizontal, 22)
+                    .padding(.bottom, 6)
                     .frame(width: 300)
                     .background(C.bg)
                     .cornerRadius(14)
