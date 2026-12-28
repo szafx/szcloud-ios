@@ -243,7 +243,9 @@ final class XunleiManager: ObservableObject {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 30
                 req.setValue("bytes=\(pos)-\(end)", forHTTPHeaderField: "Range")
-                req.setValue(XunleiApi.UA, forHTTPHeaderField: "User-Agent")
+                // 1.2.46: 试用链（trial=2）必须 Chrome-34 UA，否则 403
+                req.setValue(t.curLink.contains("trial=2") ? XunleiTrialModel.UA_CHROME34 : XunleiApi.UA,
+                             forHTTPHeaderField: "User-Agent")
                 let st = HTTPStreamer()
                 lockStreamer(t.id, st, add: true)
                 defer { lockStreamer(t.id, st, add: false) }
@@ -312,7 +314,7 @@ final class XunleiManager: ObservableObject {
         var req = URLRequest(url: url)
         req.timeoutInterval = 15
         req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        req.setValue(XunleiApi.UA, forHTTPHeaderField: "User-Agent")
+        req.setValue(link.contains("trial=2") ? XunleiTrialModel.UA_CHROME34 : XunleiApi.UA, forHTTPHeaderField: "User-Agent")
         let sem = DispatchSemaphore(value: 0)
         var total: Int64 = 0
         let task = URLSession.shared.dataTask(with: req) { _, resp, _ in

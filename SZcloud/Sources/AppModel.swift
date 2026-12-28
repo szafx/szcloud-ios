@@ -68,7 +68,7 @@ final class AppModel: ObservableObject {
     @Published var taskSelected: [String] = []
 
     // ---------- 本地页 ----------
-    @Published var localCur: URL = TaskManager.shared.downloadDir()
+    @Published var localCur: URL = TaskManager.shared.downloadRoot()
     @Published var localItems: [URL] = []
     @Published var localShowPath: URL? = nil      // 搜索态显示相对路径
     @Published var localSelMode = false
@@ -82,7 +82,7 @@ final class AppModel: ObservableObject {
     @Published var localCrumbText: String? = nil   // 搜索态单段文字
     @Published var lastLocalReload: TimeInterval = 0
 
-    var localRoot: URL { TaskManager.shared.downloadDir() }
+    var localRoot: URL { TaskManager.shared.downloadRoot() }
 
     // ---------- 我的页 ----------
     @Published var mineUser: String? = nil
@@ -1134,7 +1134,7 @@ final class AppModel: ObservableObject {
     }
 
     private func shareDiag(_ s: String) {
-        let url = TaskManager.shared.downloadDir().appendingPathComponent("share_diag.log")
+        let url = TaskManager.shared.downloadRoot().appendingPathComponent("share_diag.log")
         let line = "\(Int(Date().timeIntervalSince1970)) \(s)\n"
         if let h = try? FileHandle(forWritingTo: url) {
             _ = try? h.seekToEnd()

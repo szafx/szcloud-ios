@@ -3,17 +3,34 @@ import SwiftUI
 /// 我的页（复刻安卓 pageMine：头像/空间卡/资产卡/领取加速券/账号状态/设置/检查更新/关于/退出登录）
 struct MinePage: View {
     @ObservedObject var M = AppModel.shared
+    @ObservedObject var T = XunleiTrialModel.shared   // 1.2.46: 迅雷试用
+    @ObservedObject var tick = Ticker.shared
     @State private var assetsExpanded = false   // 1.2.21: 我的资产默认折叠
+    @State private var xlLogin = false           // 1.2.46: 迅雷登录页
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
+                let _ = tick.n   // 0.5s 刷新（迅雷试用倒计时）
                 Text("我的")
                     .font(.system(size: 22, weight: .bold))
                     .foregroundColor(C.textMain)
                     .padding(.leading, 16)
                     .padding(.top, 12)
 
+                if M.provider == "xunlei" {
+                    xunleiSection
+                } else {
+                    baiduSection
+                }
+                Color.clear.frame(height: 30)
+            }
+        }
+        .background(C.bg)
+        .fullScreenCover(isPresented: $xlLogin) { XunleiLoginView() }
+    }
+
+    @ViewBuilder private var baiduSection: some View {
                 // 头像 + 用户名 + 登录/切换账号
                 HStack(spacing: 0) {
                     ZStack {
@@ -56,7 +73,6 @@ struct MinePage: View {
 
                 if M.loggedIn { spaceCard }
                 if M.loggedIn { assetsBox }
-                if XunleiApi.isLoggedIn { xunleiRow }   // 1.2.44: 迅雷云盘配额
 
                 Rectangle().fill(C.sectionGray).frame(height: 6)
 
@@ -74,10 +90,101 @@ struct MinePage: View {
                 Hairline().padding(.leading, 50)
                 aboutRow
                 if M.loggedIn { logoutRow }
-                Color.clear.frame(height: 30)
+    }
+
+    // MARK: - 迅雷 flavor 的「我的」（1.2.46: 切到迅雷网盘时只显示迅雷账号的内容，不混百度信息）
+
+    @ViewBuilder private var xunleiSection: some View {
+        HStack(spacing: 0) {
+            ZStack {
+                Circle().fill(Color(hex: 0xEEF3FB))
+                Icon(name: "ic_nav_mine", size: 30)
             }
+            .frame(width: 56, height: 56)
+            .clipShape(Circle())
+            VStack(alignment: .leading, spacing: 3) {
+                Text(XunleiApi.isLoggedIn ? (XunleiApi.userId.isEmpty ? "已登录" : "迅雷用户 …" + String(XunleiApi.userId.suffix(6))) : "未登录")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(C.textMain)
+                Text(XunleiApi.isLoggedIn ? "迅雷云盘账号" : "登录后即可浏览迅雷云盘与下载")
+                    .font(.system(size: 11))
+                    .foregroundColor(C.textSub)
+            }
+            .padding(.leading, 14)
+            Spacer(minLength: 0)
+            Text(XunleiApi.isLoggedIn ? "切换账号" : "登录")
+                .font(.system(size: 13))
+                .foregroundColor(C.link)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(C.btnLight)
+                .clipShape(RoundedCornerShape(radius: 24, corners: [.topLeft, .bottomLeft, .topRight, .bottomRight]))
+                .contentShape(Rectangle())
+                .onTapGesture { xlLogin = true }
         }
-        .background(C.bg)
+        .padding(18)
+
+        if XunleiApi.isLoggedIn {
+            xunleiRow
+            Hairline().padding(.leading, 50)
+            xunleiTrialRow
+        }
+
+        Rectangle().fill(C.sectionGray).frame(height: 6)
+
+        updateRow
+        Hairline().padding(.leading, 50)
+        aboutRow
+        if XunleiApi.isLoggedIn { xunleiLogoutRow }
+    }
+
+    private var xunleiTrialRow: some View {
+        HStack(spacing: 0) {
+            Icon(name: "ic_v_transfer", size: 20, tint: Color(hex: 0xFF9800))
+            Text("迅雷试用（每日 4 次）")
+                .font(.system(size: 15))
+                .foregroundColor(C.textMain)
+                .padding(.leading, 12)
+            Spacer()
+            Text(T.statusText)
+                .font(.system(size: 13))
+                .foregroundColor(T.remaining > 0 || T.windowActive ? C.teal : (T.cooldownUntil != nil ? C.orange : C.textSub))
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 14)
+        .frame(height: 52)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            T.refresh()
+            M.sheet = .xlTrial
+        }
+    }
+
+    private var xunleiLogoutRow: some View {
+        HStack(spacing: 0) {
+            Icon(name: "ic_op_delete", size: 20, tint: C.redErr)
+            Text("退出登录（迅雷云盘）")
+                .font(.system(size: 15))
+                .foregroundColor(C.redErr)
+                .padding(.leading, 12)
+            Spacer()
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 14)
+        .frame(height: 52)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            M.alert = AlertKind(title: "退出迅雷云盘登录？", message: nil, confirm: "退出", cancel: "取消", onConfirm: {
+                XunleiApi.logout()
+                let xm = XunleiModel.shared
+                xm.loggedIn = false
+                xm.files = []
+                xm.stack = [XlCrumb(id: "", name: "迅雷云盘")]
+                XunleiTrialModel.shared.android = nil
+                XunleiTrialModel.shared.ios = nil
+                M.showToast("已退出迅雷云盘")
+            })
+        }
     }
 
     private var displayName: String {

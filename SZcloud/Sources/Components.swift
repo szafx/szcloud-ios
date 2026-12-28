@@ -41,6 +41,7 @@ enum SheetKind: Identifiable {
     case clearTasks(ids: [String]?)
     case boostPicker
     case trial
+    case xlTrial
 
     var id: String {
         switch self {
@@ -55,6 +56,7 @@ enum SheetKind: Identifiable {
         case .clearTasks: return "clearTasks"
         case .boostPicker: return "boostPicker"
         case .trial: return "trial"
+        case .xlTrial: return "xlTrial"
         }
     }
 }

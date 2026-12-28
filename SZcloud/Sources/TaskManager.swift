@@ -433,7 +433,7 @@ final class TaskManager: ObservableObject {
 
     /// PCDN 诊断日志（Documents/pcdn_diag.log，一行一条）
     private func pcdnDiag(_ s: String) {
-        let url = downloadDir().appendingPathComponent("pcdn_diag.log")
+        let url = downloadRoot().appendingPathComponent("pcdn_diag.log")
         let line = "\(Int(Date().timeIntervalSince1970)) \(s)\n"
         if let h = try? FileHandle(forWritingTo: url) {
             _ = try? h.seekToEnd()
@@ -456,8 +456,18 @@ final class TaskManager: ObservableObject {
         var tempCopy: String?
     }
 
-    func downloadDir() -> URL {
+    /// 下载根目录：Documents/Download（本地 tab 的根；下面再分 百度网盘/迅雷云盘 子目录，对齐安卓 Dirs）
+    func downloadRoot() -> URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Download")
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    /// 百度网盘下载目录：Documents/Download/百度网盘（1.2.46: 与迅雷云盘分文件夹）
+    func downloadDir() -> URL {
+        let dir = downloadRoot().appendingPathComponent("百度网盘")
         if !FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }

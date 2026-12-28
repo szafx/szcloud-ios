@@ -335,7 +335,7 @@ struct TransferPage: View {
             let f = DateFormatter()
             f.locale = Locale(identifier: "zh_CN")
             f.dateFormat = "MM-dd"
-            sub = Fmt.sizeB(t.size > 0 ? t.size : t.done) + " " + f.string(from: Date(timeIntervalSince1970: Double(ts) / 1000)) + " 下载到:Download ›"
+            sub = Fmt.sizeB(t.size > 0 ? t.size : t.done) + " " + f.string(from: Date(timeIntervalSince1970: Double(ts) / 1000)) + " 下载到:百度网盘 ›"
         case BFTask.QUEUED: sub = "等待中"
         case BFTask.PREPARING: sub = "获取快链中…"
         case BFTask.DOWNLOADING, BFTask.PAUSED:
@@ -491,7 +491,7 @@ struct TransferPage: View {
             toggleTask(t)
             return
         }
-        // 已完成 → 跳到「本地」下载目录（在本地页点文件名才解压/播放）
+        // 已完成 → 跳到「本地」的百度网盘目录（1.2.46: 文件都在 Download/百度网盘；在本地页点文件名才解压/播放）
         M.localCur = TaskManager.shared.downloadDir()
         M.switchTab(2)
     }

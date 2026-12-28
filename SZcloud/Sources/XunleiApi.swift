@@ -421,8 +421,13 @@ enum XunleiApi {
         return out
     }
 
-    /// 取云盘文件直链（usage=PLAY → pt=0 的快速链）
+    /// 取云盘文件直链（usage=PLAY → pt=0 的快速链）。
+    /// 1.2.46: 试用窗口内（XunleiTrialModel.windowActive）改用 usage=FETCH 拿 trial=2 链（hspu=1, ms=2MB）——
+    /// 窗口内 PLAY 会返回空 web_content_link（12-25 实测）；trial 链要 Chrome-34 UA（下载端已切）。
     static func getFileLink(_ fileId: String) throws -> String {
+        if XunleiTrialModel.shared.windowActive {
+            if let link = try? fetchFileLink(fileId) { return link }
+        }
         let j = try api("GET", "/files/" + qenc(fileId) + "?space=&usage=PLAY")
         let link = jstr(j, "web_content_link")
         if link.isEmpty {
@@ -430,6 +435,14 @@ enum XunleiApi {
             if e.isEmpty { e = jstr(j, "error_code") }
             throw IOException("迅雷无直链 \(e)")
         }
+        return link
+    }
+
+    /// usage=FETCH：平时同 PLAY；试用窗口内返回 trial=2 链
+    static func fetchFileLink(_ fileId: String) throws -> String {
+        let j = try api("GET", "/files/" + qenc(fileId) + "?space=&usage=FETCH")
+        let link = jstr(j, "web_content_link")
+        if link.isEmpty { throw IOException("迅雷无直链(fetch)") }
         return link
     }
 

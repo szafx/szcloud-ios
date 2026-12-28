@@ -987,11 +987,10 @@ struct XunleiShareLayer: View {
     }
 }
 
-// MARK: - 传输页的迅雷任务行
+// MARK: - 传输页的迅雷任务行（1.2.46: 对齐百度 taskRow 布局——42 图标/进度条/(胶囊+done/total)/副行/百分比/右侧圆形按钮）
 
 struct XlTaskRow: View {
     let t: XlTask
-    @ObservedObject var xlm = XunleiManager.shared
 
     private func fmtSpeed(_ bps: Int64) -> String {
         if bps <= 0 { return "0 B/s" }
@@ -1000,82 +999,151 @@ struct XlTaskRow: View {
         return String(format: "%.1f MB/s", Double(bps) / 1048576.0)
     }
 
-    private var statusLine: String {
-        switch t.status {
-        case XunleiManager.DONE: return "已完成 · " + Fmt.sizeB(t.size)
-        case XunleiManager.FAILED: return "失败：" + t.error
-        case XunleiManager.PAUSED: return "已暂停 · \(pct)%"
-        case XunleiManager.CANCELED: return "已取消"
-        case XunleiManager.PREPARING: return t.isMagnet ? "解析磁力…" : "准备中…"
-        default:
-            var s = "下载中 \(pct)%"
-            if t.speed > 0 { s += " · " + fmtSpeed(t.speed) }
-            return s
-        }
+    private func fmtEta(_ sec: Int64) -> String {
+        if sec < 60 { return "\(max(1, sec)) 秒" }
+        if sec < 3600 { return "\(sec / 60) 分" }
+        return "\(sec / 3600) 小时 \((sec % 3600) / 60) 分"
     }
 
-    private var pct: Int {
-        t.size > 0 ? Int(min(100, max(0, t.done * 100 / t.size))) : 0
-    }
+    private var st: String { t.status }
+    private var paused: Bool { st == XunleiManager.PAUSED }
+    private var showProg: Bool { (st == XunleiManager.DOWNLOADING || paused) && t.size > 0 }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Icon(name: t.isMagnet ? "ic_ft_bt" : FileIcons.listIcon(name: t.name), size: 30)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(t.name)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(C.textMain)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text((t.isMagnet ? "磁力 · " : "迅雷云盘 · ") + statusLine)
-                        .font(.system(size: 11))
-                        .foregroundColor(t.status == XunleiManager.FAILED ? C.redErr : C.textSub)
-                        .lineLimit(1)
+        let subInfo = subText()
+        return HStack(spacing: 0) {
+            Icon(name: t.isMagnet ? "ic_ft_bt" : FileIcons.listIcon(name: t.name), size: 42)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(t.name.isEmpty ? "磁力任务" : t.name)
+                    .font(.system(size: 15))
+                    .foregroundColor(C.textMain)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if showProg {
+                    let frac = max(0.0, min(1.0, Double(t.done) / Double(max(1, t.size))))
+                    RoundedRectangle(cornerRadius: 1.5).fill(C.progressTrack)
+                        .frame(height: 3)
+                        .overlay(alignment: .leading) {
+                            Rectangle().fill(Color(hex: 0x2E8FFF))
+                                .scaleEffect(x: CGFloat(frac), y: 1, anchor: .leading)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 1.5))
+                        .padding(.top, 7)
                 }
-                Spacer(minLength: 0)
-                controls
-            }
-            if t.status == XunleiManager.DOWNLOADING || t.status == XunleiManager.PAUSED {
-                GeometryReader { g in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(C.chipBg).frame(height: 3)
-                        Capsule().fill(C.link).frame(width: max(0, g.size.width * CGFloat(pct) / 100.0), height: 3)
+                if st == XunleiManager.DOWNLOADING || paused {
+                    // 行1 = 胶囊 + 已下载/总大小（对齐百度 1.2.25 布局）
+                    HStack(spacing: 6) {
+                        xlPill()
+                        Text(Fmt.sizeB(t.done) + "/" + Fmt.sizeB(t.size))
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(hex: 0xA9B2C3))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 0)
                     }
+                    .padding(.top, 5)
                 }
-                .frame(height: 3)
+                if !subInfo.text.isEmpty {
+                    Text(subInfo.text)
+                        .font(.system(size: 11))
+                        .foregroundColor(subInfo.color)
+                        .lineLimit(1)
+                        .padding(.top, 3)
+                }
             }
+            .padding(.leading, 12)
+            Spacer(minLength: 0)
+            if showProg {
+                Text("\(Int(min(100, Double(t.done) * 100.0 / Double(max(1, t.size)))))%")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Color(hex: 0x8A94A6))
+                    .padding(.trailing, 4)
+            }
+            ZStack {
+                Circle().fill(Color(hex: 0xEAF4FF)).frame(width: 30, height: 30)
+                Icon(name: toggleIcon, size: 18, tint: Color(hex: 0x2E8FFF))
+            }
+            .frame(width: 42, height: 46)
+            .contentShape(Rectangle())
+            .onTapGesture { mainTap() }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.leading, 14)
+        .padding(.trailing, 10)
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
+        .onTapGesture { mainTap() }
+        .onLongPressGesture(minimumDuration: 0.4) { askRemove() }
     }
 
-    @ViewBuilder private var controls: some View {
-        switch t.status {
-        case XunleiManager.DOWNLOADING, XunleiManager.QUEUED, XunleiManager.PREPARING:
-            HStack(spacing: 6) {
-                ctlBtn("⏸", "暂停") { XunleiManager.shared.pause(t) }
-                ctlBtn("✕", "取消") { XunleiManager.shared.cancel(t) }
-            }
+    private var toggleIcon: String {
+        if st == XunleiManager.DOWNLOADING || st == XunleiManager.PREPARING || st == XunleiManager.QUEUED { return "ic_op_pause" }
+        if st == XunleiManager.PAUSED { return "ic_op_play" }
+        return "ic_op_retry"
+    }
+
+    private func mainTap() {
+        switch st {
+        case XunleiManager.DOWNLOADING, XunleiManager.PREPARING, XunleiManager.QUEUED:
+            XunleiManager.shared.pause(t)
         case XunleiManager.PAUSED:
-            ctlBtn("▶", "继续") { XunleiManager.shared.resume(t) }
-            ctlBtn("✕", "取消") { XunleiManager.shared.cancel(t) }
-        case XunleiManager.FAILED:
-            ctlBtn("↻", "重试") { XunleiManager.shared.retry(t) }
-            ctlBtn("✕", "删除") { XunleiManager.shared.remove(t) }
+            XunleiManager.shared.resume(t)
+        case XunleiManager.FAILED, XunleiManager.CANCELED:
+            XunleiManager.shared.retry(t)
+        case XunleiManager.DONE:
+            // 1.2.46: 点已完成任务 → 跳「本地」的迅雷云盘目录（对齐百度 DONE 跳本地）
+            let m = AppModel.shared
+            m.localSearchShown = false
+            m.localSearchQuery = ""
+            m.localCur = XunleiManager.shared.downloadDir()
+            m.switchTab(2)
         default:
-            ctlBtn("✕", "删除") { XunleiManager.shared.remove(t) }
+            break
         }
     }
 
-    private func ctlBtn(_ sym: String, _ tip: String, _ action: @escaping () -> Void) -> some View {
-        Text(sym)
-            .font(.system(size: 14, weight: .bold))
-            .foregroundColor(C.textMid)
-            .frame(width: 30, height: 30)
-            .background(C.chipBg)
-            .clipShape(Circle())
-            .contentShape(Circle())
-            .onTapGesture { action() }
+    private func askRemove() {
+        AppModel.shared.alert = AlertKind(title: "删除任务「\(t.name)」？", message: "只删任务记录（已下载的文件保留）",
+                                          confirm: "删除", cancel: "取消", onConfirm: {
+            XunleiManager.shared.remove(t)
+        })
+    }
+
+    private func xlPill() -> some View {
+        let c: Color = t.isMagnet ? Color(hex: 0xFF9800) : Color(hex: 0x00A88F)
+        return Text(t.isMagnet ? "磁力" : "迅雷云盘")
+            .font(.system(size: 10))
+            .foregroundColor(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(RoundedRectangle(cornerRadius: 4).fill(c))
+    }
+
+    private func subText() -> (text: String, color: Color) {
+        switch st {
+        case XunleiManager.DONE:
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "zh_CN")
+            f.dateFormat = "MM-dd"
+            let ts = t.doneAt > 0 ? t.doneAt : Int64(Date().timeIntervalSince1970 * 1000)
+            return (Fmt.sizeB(max(t.size, t.done)) + " " + f.string(from: Date(timeIntervalSince1970: Double(ts) / 1000)) + " 下载到:迅雷云盘 ›",
+                    Color(hex: 0xA9B2C3))
+        case XunleiManager.QUEUED: return ("等待中", Color(hex: 0xA9B2C3))
+        case XunleiManager.PREPARING: return (t.isMagnet ? "解析磁力…" : "获取快链中…", Color(hex: 0xA9B2C3))
+        case XunleiManager.DOWNLOADING, XunleiManager.PAUSED:
+            var parts: [String] = []
+            if st == XunleiManager.DOWNLOADING {
+                if t.speed > 0 { parts.append(fmtSpeed(t.speed)) }
+                let remain = t.size - t.done
+                if remain > 0 && t.speed > 0 { parts.append("剩 " + fmtEta(remain / max(1, t.speed))) }
+                if parts.isEmpty { parts.append("连接节点中…") }
+            } else {
+                parts.append("已暂停")
+            }
+            return (parts.joined(separator: " · "), Color(hex: 0xA9B2C3))
+        case XunleiManager.FAILED:
+            return (t.error.isEmpty ? "下载失败" : t.error, C.red)
+        default:
+            return ("已取消", Color(hex: 0xA9B2C3))
+        }
     }
 }
