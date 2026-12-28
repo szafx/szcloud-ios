@@ -480,7 +480,7 @@ enum XunleiApi {
 
     static func shareInfo(_ shareId: String, passCode: String) throws -> XlShareInfo {
         let q = "/share?share_id=" + qenc(shareId) + "&pass_code=" + qenc(passCode) + "&thumbnail_size=SIZE_SMALL"
-        let j = try api("GET", q, nil, auth: false)
+        let j = try api("GET", q, auth: false)
         var s = XlShareInfo()
         s.shareId = shareId
         s.status = jstr(j, "share_status")
@@ -501,7 +501,7 @@ enum XunleiApi {
             + "&parent_id=" + qenc(parentId)
             + "&pass_code_token=" + qenc(passCodeToken)
             + "&thumbnail_size=SIZE_SMALL&page_token=" + qenc(pageToken)
-        let j = try api("GET", q, nil, auth: false)
+        let j = try api("GET", q, auth: false)
         var out: [XlFile] = []
         for o in (j["files"] as? [[String: Any]]) ?? [] { out.append(parseFile(o)) }
         return out
