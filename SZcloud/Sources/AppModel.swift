@@ -1110,8 +1110,14 @@ final class AppModel: ObservableObject {
         guard let text = pb.string, !text.isEmpty, text.count <= 500 else { shareDiag("string nil/empty"); return }
         shareDiag("text=\(text.prefix(50))")
         if text == lastShareClip { return }
-        // 1.2.44: 迅雷分享链接/口令 → 直接开迅雷分享页（pan.xunlei.com/s/… 或 #x…#
+        // 1.2.44: 迅雷分享链接/口令 → 直接开迅雷分享页（pan.xunlei.com/s/… 或 #x…#）；magnet: 直接加磁力任务
         if !text.contains("pan.baidu.com/s/") {
+            if text.lowercased().hasPrefix("magnet:") {
+                lastShareClip = text
+                XunleiManager.shared.addMagnet(text)
+                showToast("已添加磁力下载")
+                return
+            }
             if XunleiModel.looksLikeXunleiShare(text) {
                 lastShareClip = text
                 XunleiModel.shared.openShareText(text)

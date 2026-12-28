@@ -305,12 +305,13 @@ struct XunleiNetPage: View {
                 VStack {
                     HStack {
                         Spacer()
-                        AnchoredMenu(items: ["新建文件夹", "全盘搜索", "刷新"],
-                                     icons: ["ic_new_folder", "ic_search_fill", "ic_v_refresh"],
+                        AnchoredMenu(items: ["新建文件夹", "全盘搜索", "添加磁力", "刷新"],
+                                     icons: ["ic_new_folder", "ic_search_fill", "ic_ft_bt", "ic_v_refresh"],
                                      checkedIndex: -1) { i in
                             showMore = false
                             if i == 0 { askNewFolder() }
                             else if i == 1 { askSearch() }
+                            else if i == 2 { askMagnet() }
                             else { X.load() }
                         }
                         .padding(.trailing, 8)
@@ -534,16 +535,33 @@ struct XunleiNetPage: View {
     }
 
     private func askSearch() {
-        M.alert = AlertKind(title: "迅雷全盘搜索 / 打开分享", input: "", placeholder: "关键词 / 分享链接 / 口令",
+        M.alert = AlertKind(title: "迅雷全盘搜索 / 打开分享", input: "", placeholder: "关键词 / 分享链接 / 口令 / 磁力",
                             confirm: "搜索", cancel: "取消", onConfirmInput: { text in
             let t = text.trimmingCharacters(in: .whitespaces)
             if t.isEmpty { return }
-            if XunleiModel.looksLikeXunleiShare(t) {
+            if t.lowercased().hasPrefix("magnet:") {
+                XunleiManager.shared.addMagnet(t)
+                M.showToast("已添加磁力下载")
+            } else if XunleiModel.looksLikeXunleiShare(t) {
                 X.openShareText(t)
             } else if t.contains("pan.xunlei.com") || t.contains("http") {
                 X.openShareText(t)
             } else {
                 X.runSearch(t)
+            }
+        })
+    }
+
+    private func askMagnet() {
+        M.alert = AlertKind(title: "添加磁力链接", input: "", placeholder: "magnet:?xt=urn:btih:…",
+                            confirm: "下载", cancel: "取消", onConfirmInput: { text in
+            let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { return }
+            let task = XunleiManager.shared.addMagnet(t)
+            if task.status == XunleiManager.FAILED {
+                M.showToast(task.error.isEmpty ? "磁力链接无效" : task.error)
+            } else {
+                M.showToast("已添加磁力下载")
             }
         })
     }
