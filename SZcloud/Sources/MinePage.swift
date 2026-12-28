@@ -56,6 +56,7 @@ struct MinePage: View {
 
                 if M.loggedIn { spaceCard }
                 if M.loggedIn { assetsBox }
+                if XunleiApi.isLoggedIn { xunleiRow }   // 1.2.44: 迅雷云盘配额
 
                 Rectangle().fill(C.sectionGray).frame(height: 6)
 
@@ -83,6 +84,41 @@ struct MinePage: View {
         if !M.loggedIn { return "未登录" }
         if let u = M.mineUser, !u.isEmpty { return u }
         return "已登录"
+    }
+
+    // MARK: - 迅雷云盘配额（1.2.44）
+
+    @State private var xlQuota: [Int64] = []
+
+    private var xunleiRow: some View {
+        HStack(spacing: 0) {
+            Text("迅雷云盘")
+                .font(.system(size: 13))
+                .foregroundColor(C.textMid)
+            Spacer()
+            if xlQuota.count >= 2, xlQuota[1] > 0 {
+                Text("已用 " + Fmt.sizeB(xlQuota[0]) + " / 共 " + Fmt.sizeB(xlQuota[1]))
+                    .font(.system(size: 12))
+                    .foregroundColor(C.textSub)
+            } else {
+                Text("点此加载配额")
+                    .font(.system(size: 12))
+                    .foregroundColor(C.link)
+            }
+        }
+        .padding(.horizontal, 18)
+        .frame(height: 36)
+        .contentShape(Rectangle())
+        .onTapGesture { loadXlQuota() }
+        .onAppear { if xlQuota.isEmpty { loadXlQuota() } }
+    }
+
+    private func loadXlQuota() {
+        DispatchQueue.global().async {
+            if let q = try? XunleiApi.aboutQuota() {
+                DispatchQueue.main.async { xlQuota = [q.used, q.total] }
+            }
+        }
     }
 
     // MARK: - 网盘空间卡

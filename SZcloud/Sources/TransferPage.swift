@@ -4,6 +4,7 @@ import SwiftUI
 struct TransferPage: View {
     @ObservedObject var M = AppModel.shared
     @ObservedObject var tick = Ticker.shared
+    @ObservedObject var xlm = XunleiManager.shared   // 1.2.44: 迅雷任务
 
     private enum Row: Identifiable {
         case header(String)
@@ -52,11 +53,14 @@ struct TransferPage: View {
     private var hasActive: Bool {
         allTasks.contains {
             $0.status == BFTask.QUEUED || $0.status == BFTask.PREPARING || $0.status == BFTask.DOWNLOADING
+        } || XunleiManager.shared.list().contains {
+            $0.status == XunleiManager.QUEUED || $0.status == XunleiManager.PREPARING || $0.status == XunleiManager.DOWNLOADING
         }
     }
 
     private var totalSpeed: Int64 {
         allTasks.filter { $0.status == BFTask.DOWNLOADING }.reduce(0) { $0 + $1.speed }
+            + XunleiManager.shared.list().filter { $0.status == XunleiManager.DOWNLOADING }.reduce(Int64(0)) { $0 + $1.speed }
     }
 
     /// 1.2.20: 总下载进度（全部进行中任务 done/size 合计）%
@@ -233,6 +237,17 @@ struct TransferPage: View {
     private var taskList: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
+                let xlTasks = XunleiManager.shared.list()
+                if !xlTasks.isEmpty {
+                    Text("迅雷云盘任务")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(C.textMain)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 16)
+                        .padding(.top, 14)
+                        .padding(.bottom, 6)
+                    ForEach(xlTasks) { t in XlTaskRow(t: t) }
+                }
                 ForEach(rows) { row in
                     switch row {
                     case .header(let h):

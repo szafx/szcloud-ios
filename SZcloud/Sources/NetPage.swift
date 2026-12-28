@@ -8,6 +8,14 @@ struct NetPage: View {
     @State private var showCrumbMenu = false
 
     var body: some View {
+        if M.provider == "xunlei" {
+            XunleiNetPage()
+        } else {
+            baiduBody
+        }
+    }
+
+    private var baiduBody: some View {
         ZStack {
             VStack(spacing: 0) {
                 topBar.frame(height: 48)
@@ -114,9 +122,11 @@ struct NetPage: View {
                 .padding(.horizontal, 12)
             } else {
                 HStack(spacing: 0) {
-                    Text("文件")
+                    Text("百度网盘 ▾")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(C.textMain)
+                        .contentShape(Rectangle())
+                        .onTapGesture { M.askProviderSwitch() }
                     Spacer()
                     Icon(name: "ic_v_settings", size: 24, tint: C.textMid)
                         .frame(width: 40, height: 40)

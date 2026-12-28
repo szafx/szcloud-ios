@@ -23,6 +23,11 @@ enum Prefs {
         get { d.string(forKey: "lastDir") ?? "/" }
         set { d.set(newValue, forKey: "lastDir") }
     }
+    /// 1.2.44: 网盘 provider（"baidu" / "xunlei"）
+    static var provider: String {
+        get { d.string(forKey: "provider") ?? "baidu" }
+        set { d.set(newValue, forKey: "provider") }
+    }
     static var speedLimitKB: Int {
         get { d.integer(forKey: "limitKB") }
         set { d.set(newValue, forKey: "limitKB") }

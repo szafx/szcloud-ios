@@ -28,6 +28,7 @@ struct ContentView: View {
             UploadLayer()
             ShareLayer()
             SharePromptLayer()
+            XunleiShareLayer()   // 1.2.44: 迅雷分享页
         }
         .fullScreenCover(item: $M.playerRoute) { r in
             PlayerScreen(spec: r.spec)
@@ -46,6 +47,8 @@ struct ContentView: View {
         if booted { return }
         booted = true
         BaiduApi.cookie = Prefs.cookie
+        XunleiApi.loadToken()                                  // 1.2.44: 迅雷云盘登录态
+        XunleiModel.shared.loggedIn = XunleiApi.isLoggedIn
         NodeEngine.shared.start()
         Notifications.requestAuth()
         _ = TaskManager.shared

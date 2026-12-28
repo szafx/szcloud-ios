@@ -39,6 +39,7 @@ final class AppModel: ObservableObject {
     }
 
     // ---------- 网盘页 ----------
+    @Published var provider = Prefs.provider        // 1.2.44: "baidu" / "xunlei"
     @Published var currentPath = "/"
     @Published var currentFiles: [BFile] = []
     @Published var viewFiles: [BFile] = []       // 排序/过滤后的可见列表
@@ -156,6 +157,26 @@ final class AppModel: ObservableObject {
             loadLocal()
         } else if t == 3 {
             refreshMine()
+        }
+    }
+
+    /// 1.2.44: 网盘 provider 切换（网盘页标题点一下）
+    func askProviderSwitch() {
+        alert = AlertKind(title: "切换网盘", message: "当前：" + (provider == "xunlei" ? "迅雷云盘" : "百度网盘"),
+                          confirm: "百度网盘", cancel: "取消",
+                          onConfirm: { self.setProvider("baidu") },
+                          extra: "迅雷云盘", onExtra: { self.setProvider("xunlei") })
+    }
+
+    func setProvider(_ p: String) {
+        provider = p
+        Prefs.provider = p
+        if p == "xunlei" {
+            if XunleiApi.isLoggedIn && XunleiModel.shared.files.isEmpty && !XunleiModel.shared.loading {
+                XunleiModel.shared.load()
+            }
+        } else {
+            loadDir(currentPath)
         }
     }
 
@@ -1089,7 +1110,14 @@ final class AppModel: ObservableObject {
         guard let text = pb.string, !text.isEmpty, text.count <= 500 else { shareDiag("string nil/empty"); return }
         shareDiag("text=\(text.prefix(50))")
         if text == lastShareClip { return }
-        if !text.contains("pan.baidu.com/s/") { return }
+        // 1.2.44: 迅雷分享链接/口令 → 直接开迅雷分享页（pan.xunlei.com/s/… 或 #x…#
+        if !text.contains("pan.baidu.com/s/") {
+            if XunleiModel.looksLikeXunleiShare(text) {
+                lastShareClip = text
+                XunleiModel.shared.openShareText(text)
+            }
+            return
+        }
         guard let sp = AppModel.parseShareLink(text) else { return }
         lastShareClip = text
         DispatchQueue.main.async {
